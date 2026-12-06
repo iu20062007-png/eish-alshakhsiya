@@ -9,6 +9,8 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,67 +21,148 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Node.js 20
-        uses: actions/setup-node@v4
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform and build tools
+        run: |
+          SDKMANAGER="$(command -v sdkmanager || echo "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$SDKMANAGER" --licenses
+          "$SDKMANAGER" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Set up Gradle 8.5
+        uses: gradle/actions/setup-gradle@v3
         with:
-          node-version: '20'
+          gradle-version: '8.5'
 
-      - name: Install Bubblewrap CLI
-        run: npm install -g @bubblewrap/cli
-
-      - name: Generate signing key password
+      - name: Generate TWA Android project (non-interactive)
         run: |
-          openssl rand -hex 16 > keystore-password.txt
-          echo "KEYSTORE_PASSWORD=$(cat keystore-password.txt)" >> "$GITHUB_ENV"
+          set -e
+          rm -rf twa-app
+          mkdir -p twa-app/app/src/main/res/values
+          mkdir -p twa-app/app/src/main/res/mipmap-hdpi
+          mkdir -p twa-app/app/src/main/res/mipmap-mdpi
+          mkdir -p twa-app/app/src/main/res/mipmap-xhdpi
+          mkdir -p twa-app/app/src/main/res/mipmap-xxhdpi
+          mkdir -p twa-app/app/src/main/res/mipmap-xxxhdpi
+          cat > twa-app/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'eish-alshakhsiya'
+          include ':app'
+          EOF
+          cat > twa-app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          EOF
+          cat > twa-app/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          EOF
+          cat > twa-app/app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.baqer.eishalshakhsiya'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.baqer.eishalshakhsiya'
+                  minSdk 23
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+              implementation 'androidx.browser:browser:1.8.0'
+          }
+          EOF
+          cat > twa-app/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <application
+                  android:label="عيش الشخصية"
+                  android:icon="@mipmap/ic_launcher"
+                  android:theme="@style/Theme.AppCompat.NoActionBar">
+                  <activity
+                      android:name="androidx.browser.trusted.LauncherActivity"
+                      android:exported="true"
+                      android:label="عيش الشخصية">
+                      <meta-data
+                          android:name="android.support.customtabs.trusted.DEFAULT_URL"
+                          android:value="https://iu20062007-png.github.io/eish-alshakhsiya/" />
+                      <meta-data
+                          android:name="asset_statements"
+                          android:resource="@string/asset_statements" />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > twa-app/app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">عيش الشخصية</string>
+              <string name="asset_statements">[{ "relation": ["delegate_permission/common.use_as_origin"], "target": { "namespace": "web", "site": "https://iu20062007-png.github.io/eish-alshakhsiya" } }]</string>
+          </resources>
+          EOF
+          cp icons/icon-192.png twa-app/app/src/main/res/mipmap-hdpi/ic_launcher.png
+          cp icons/icon-192.png twa-app/app/src/main/res/mipmap-mdpi/ic_launcher.png
+          cp icons/icon-192.png twa-app/app/src/main/res/mipmap-xhdpi/ic_launcher.png
+          cp icons/icon-512.png twa-app/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+          cp icons/icon-512.png twa-app/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          find twa-app -type f | sort
 
-      - name: Initialize TWA project
+      - name: Build debug APK
         run: |
-          printf 'y\n\n\n\n\n\n\n\n\n\n' | bubblewrap init \
-            --manifest https://iu20062007-png.github.io/eish-alshakhsiya/manifest.webmanifest \
-            --directory twa \
-            --packageId io.github.iu20062007_png.twa \
-            --skipPwaValidation \
-            --jdkPath "$JAVA_HOME" \
-            --androidSdkPath "$ANDROID_SDK_ROOT" \
-            --keystorePath android.keystore \
-            --keystorePassword "$KEYSTORE_PASSWORD" \
-            --keyAlias android \
-            --keyPassword "$KEYSTORE_PASSWORD"
-
-      - name: Build signed APK
-        working-directory: twa
-        run: bubblewrap build
-
-      - name: List build outputs
-        run: |
-          ls -la twa
-          find twa -name '*.apk' -o -name '*.keystore' | head -20
-          ls -la twa/app/build/outputs/apk/release/ || true
-
-      - name: Rename APK
-        run: cp twa/app-release-signed.apk eish-alshakhsiya-v1.0.apk
+          cd twa-app
+          gradle :app:assembleDebug --stacktrace
+          ls -lh app/build/outputs/apk/debug/app-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/eish-alshakhsiya-v1.0.apk"
+          ls -lh "$GITHUB_WORKSPACE/eish-alshakhsiya-v1.0.apk"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: eish-alshakhsiya-apk
           path: eish-alshakhsiya-v1.0.apk
+          if-no-files-found: error
 
-      - name: Upload signing keystore artifact
-        uses: actions/upload-artifact@v4
+      - name: Publish GitHub Release v1.0
+        uses: softprops/action-gh-release@v2
         with:
-          name: eish-alshakhsiya-signing-keystore
-          path: |
-            twa/android.keystore
-            keystore-password.txt
-          if-no-files-found: warn
-
-      - name: Create GitHub Release v1.0
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create v1.0 eish-alshakhsiya-v1.0.apk \
-            --title "عيش الشخصية — النسخة الأولى" \
-            --notes "تطبيق «عيش الشخصية» لنظام أندرويد — النسخة الأولى (المرحلة 1: مرآة حية).
-
-          حمّل ملف APK وثبّته على هاتفك. عند التثبيت سيطلب أندرويد السماح بالتثبيت من المتصفح (تثبيت من مصدر غير معروف) — اسمح بذلك لمرة واحدة لإكمال التثبيت."
+          tag_name: v1.0
+          name: عيش الشخصية — APK
+          body: |
+            تطبيق «عيش الشخصية» لنظام أندرويد — نسخة debug للتجربة والتثبيت.
+            يفتح التطبيق نسخة الويب https://iu20062007-png.github.io/eish-alshakhsiya/ داخل التطبيق.
+          files: eish-alshakhsiya-v1.0.apk
