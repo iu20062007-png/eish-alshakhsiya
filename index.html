@@ -10,6 +10,7 @@
 <link rel="icon" type="image/png" sizes="512x512" href="icons/icon-512.png">
 <link rel="apple-touch-icon" href="icons/icon-192.png">
 <link rel="stylesheet" href="css/style.css">
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
 <script type="importmap">
 {
   "imports": {
@@ -49,7 +50,7 @@
     <button id="btnLoadChar" class="ctlBtn">📂 تحميل شخصية</button>
     <button id="btnTogglePip" class="ctlBtn">🎥 الكاميرا</button>
     <button id="btnResetPose" class="ctlBtn">↺ إعادة الضبط</button>
-    <input type="file" id="fileChar" accept=".vrm,.glb" hidden>
+    <input type="file" id="fileChar" accept=".vrm,.glb,.fbx,.zip" hidden>
   </footer>
 
   <!-- start overlay -->
@@ -62,7 +63,7 @@
       <p class="privacy">🔒 كل المعالجة تصير بجهازك نفسه — الكاميرا ما تنرسل لأي مكان.</p>
       <button id="btnStart">ابدأ</button>
       <div id="loadProgress"></div>
-      <button id="btnLoadChar2" class="linkBtn">أو حمّل ملف شخصية (VRM / GLB) من جهازك</button>
+      <button id="btnLoadChar2" class="linkBtn">أو حمّل ملف شخصية (VRM / GLB / FBX / ZIP) من جهازك</button>
     </div>
   </div>
 

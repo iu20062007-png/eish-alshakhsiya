@@ -25,12 +25,28 @@ CDN); after that the character file itself is bundled locally.
   MediaPipe Pose/Face/Hand landmarkers, Kalidokit solving
 - `assets/avatars/alicia.vrm` — bundled default character
   (Alicia Solid © DWANGO — see `assets/avatars/CHARACTERS.md` for the license)
-- «تحميل شخصية» button loads any `.vrm` file (full support) or a `.glb`
-  (best-effort: bones/morphs are matched by name — made for future
-  factory-generated characters)
+- «تحميل شخصية» button loads character files from the device:
+  - `.vrm` — **full support** (bones, fingers, face expressions).
+  - `.glb` / `.fbx` — **best-effort**: bones are matched to the mirror rig
+    by name, including the Mixamo scheme (`mixamorig:Hips`, `LeftArm` =
+    upper arm, `LeftForeArm` = lower arm, `Spine1/2`, finger bones
+    `…HandIndex1..3`, `Pinky` = little finger) and plain names (`Hips`,
+    `Spine`, `Head`…). ARKit-named morph targets drive the face when the
+    model has them; a model without morphs moves its body/head only and
+    the app says so in its status line. **A model with no skeleton
+    (unrigged) is displayed but does not move.**
+  - `.zip` — auto-extracted in the browser: the app finds the model
+    (`.vrm`/`.glb`/`.fbx`) inside, even in a subfolder, and resolves its
+    texture files from the same archive by relative path or file name.
+    A zip with no supported model gets a clear Arabic error message.
+  - A lone `.fbx` cannot reach texture files sitting next to it on disk
+    (browsers don't allow that), so unbundled textures fall back to plain
+    white and the model loads untextured — put the FBX + textures in a
+    `.zip` to keep them.
 
 ## Pinned versions
 
 three 0.170.0 · @pixiv/three-vrm 3.4.0 · kalidokit 1.1.5 ·
 @mediapipe/tasks-vision 0.10.14 (models: pose_landmarker_lite,
-face_landmarker, hand_landmarker — Google's official model storage).
+face_landmarker, hand_landmarker — Google's official model storage) ·
+jszip 3.10.1 (zip extraction, loaded as a classic script).
