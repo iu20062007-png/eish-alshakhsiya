@@ -20,6 +20,7 @@ import {
 const MP_WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm';
 const MODEL_URLS = {
   pose: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',
+  poseFull: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task',
   face: 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task',
   hand: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
 };
@@ -29,6 +30,7 @@ const DEFAULT_CHARACTER = 'assets/avatars/alicia.vrm';
 const $ = (id) => document.getElementById(id);
 const stageEl = $('stage'), statusEl = $('statusLine'), progressEl = $('loadProgress');
 const pipVideo = $('pip'), pipWrap = $('pipWrap');
+const skelCanvas = $('skelCanvas'), skelCtx = skelCanvas ? skelCanvas.getContext('2d') : null;
 const overlay = $('startOverlay');
 const badgeBody = $('badgeBody'), badgeFace = $('badgeFace'), badgeHandL = $('badgeHandL'), badgeHandR = $('badgeHandR'), badgeFps = $('badgeFps');
 
@@ -49,6 +51,7 @@ window.__MIRROR = {
   frameCount: 0, perfMs: 0, perfN: 0, // fix-round instrumentation
   modelRuns: { pose: 0, face: 0, hands: 0 }, modelMs: { pose: 0, face: 0, hands: 0 },
   renderFrames: 0, runSeconds: 0, capture: null,
+  delegateInfo: null, poseModel: null, flipRejections: 0, skelOn: true,
 };
 window.addEventListener('error', (e) => window.__MIRROR.errors.push(String(e.message || e.error || e)));
 window.addEventListener('unhandledrejection', (e) => window.__MIRROR.errors.push('rejection: ' + String(e.reason)));
@@ -202,7 +205,7 @@ class ChannelFilter { // one scalar channel: median-3 -> One Euro
 }
 const FILTER_PARAMS = {
   bone:   { minCutoff: 0.8, beta: 0.5 },   // body + head bones (radians)
-  finger: { minCutoff: 1.4, beta: 0.6 },   // finger bones: a bit livelier
+  finger: { minCutoff: 2.2, beta: 0.8 },   // fingers: responsiveness over smoothing (round 2 — at phone cadence the old values were mostly lag)
   face:   { minCutoff: 0.8, beta: 0.2 },   // expression channels 0..1
   mouth:  { minCutoff: 1.2, beta: 0.3 },   // jaw / mouth shapes
   blink:  { minCutoff: 3.0, beta: 0.5 },   // blinks are fast — keep them
@@ -354,8 +357,16 @@ const WHITE_PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAA
 function makeTextureResolver(filesByPath, filesByName) {
   return (url) => {
     const u0 = String(url);
-    if (u0.startsWith('blob:') || u0.startsWith('data:')) return url;
-    let u = u0;
+    if (u0.startsWith('data:')) return url;
+    /* A blob: URL WE issued (the model itself, an extracted texture) is
+       valid as-is. But GLTFLoader also FABRICATES blob: URLs when it
+       resolves a relative texture name against the model's blob: base —
+       'blob:<origin>/skin.png' — and those point at no real blob. The
+       old code returned them untouched, so every external texture of a
+       zipped GLB failed to load ("Couldn't load texture"). Strip the
+       fabricated prefix and resolve by path/name like any relative URL. */
+    if (u0.startsWith('blob:') && liveObjectUrls.includes(u0)) return url;
+    let u = u0.startsWith('blob:') ? u0.slice(5) : u0;
     try { u = decodeURIComponent(u); } catch (e) { /* keep raw */ }
     u = u.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
     const hit = filesByPath.get(u.toLowerCase()) || filesByName.get(u.split('/').pop().toLowerCase());
@@ -372,12 +383,45 @@ function makeManager(resolver) {
   return m;
 }
 
-/* Unpack a .zip in the browser: find the model (.vrm/.glb/.fbx) and turn
-   every other entry (textures…) into a blob URL the loaders can resolve
-   by relative path or bare file name. Returns null when no model inside. */
+/* JSZip arrives via a classic <script> tag in index.html. If that tag
+   failed (network hiccup, blocked CDN, offline build), ZIP support used
+   to die silently behind the generic "can't read this file" message —
+   Baqer hit exactly this ("ميكدر يقرأ ملف zip"). Now: try to load the
+   library on demand, and if it truly cannot load, say so in plain
+   Arabic instead of blaming the user's file. */
+const JSZIP_URL = 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js';
+async function ensureJSZip() {
+  if (window.JSZip) return true;
+  try {
+    await new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = JSZIP_URL;
+      s.onload = resolve;
+      s.onerror = reject;
+      setTimeout(reject, 15000, new Error('jszip load timeout'));
+      document.head.appendChild(s);
+    });
+  } catch (e) { /* fall through to the check below */ }
+  if (window.JSZip) return true;
+  const err = new Error('⚠️ أداة فتح ملفات ZIP ما تحمّلت — تحقق من اتصال الإنترنت وحدّث الصفحة ثم حاول مرة ثانية');
+  err.code = 'ZIP_LIB';
+  throw err;
+}
+
+/* Unpack a .zip in the browser: find the model (.vrm/.glb/.fbx, at ANY
+   folder depth) and turn every other entry (textures…) into a blob URL
+   the loaders can resolve by relative path or bare file name. Returns
+   null when no model inside. */
 async function extractFromZip(file) {
-  if (!window.JSZip) throw new Error('JSZip غير محمّلة');
-  const zip = await window.JSZip.loadAsync(file);
+  await ensureJSZip();
+  let zip;
+  try {
+    zip = await window.JSZip.loadAsync(file);
+  } catch (e) {
+    const err = new Error('⚠️ هالملف ما انفتح كـ ZIP — يمكن تالف أو مو ZIP أصلاً (مثل RAR متسمّي ZIP)');
+    err.code = 'ZIP_BAD';
+    throw err;
+  }
   const entries = [];
   zip.forEach((relPath, entry) => {
     const p = relPath.replace(/\\/g, '/');
@@ -448,7 +492,17 @@ async function loadCharacterFile(file) {
   const ext = name.split('.').pop().toLowerCase();
   if (ext === 'zip') {
     setStatus('جارٍ فتح الحزمة…');
-    const extracted = await extractFromZip(file);
+    let extracted;
+    try {
+      extracted = await extractFromZip(file);
+    } catch (e) {
+      if (e && e.code) { // ZIP_LIB / ZIP_BAD carry their own plain-Arabic explanation
+        setStatus(e.message);
+        window.__MIRROR.lastLoadStatus = e.message;
+        return null;
+      }
+      throw e;
+    }
     if (!extracted) {
       const msg = '⚠️ الحزمة ما بيها نموذج مدعوم — لازم تحتوي ملف VRM أو GLB أو FBX';
       setStatus(msg);
@@ -495,7 +549,13 @@ function logWrite(bone, info) {
 function setTargetRotation(rig, boneName, rotation, dampener = 1, tau = 0.08) {
   const node = rig.getBone(boneName);
   if (!node || !rotation) return;
-  const t = performance.now() / 1000;
+  const nowMs = performance.now();
+  const t = nowMs / 1000;
+  /* Re-acquisition blend (round 2): for ~160ms after a part is found
+     again, ease in more slowly instead of snapping to the new solve. */
+  if (writePart !== 'rest' && presence.reacq[writePart] && nowMs < presence.reacq[writePart]) {
+    tau = Math.max(tau, 0.13);
+  }
   const isFinger = /Proximal|Intermediate|Distal|Metacarpal/.test(boneName);
   const kind = isFinger ? 'finger' : 'bone';
   const fx = rig.filters.get(boneName + ':x', kind);
@@ -510,8 +570,12 @@ function setTargetRotation(rig, boneName, rotation, dampener = 1, tau = 0.08) {
     const m = Math.max(Math.abs(dx), Math.abs(dy), Math.abs(dz));
     /* Hold radius per bone: head/neck get a much smaller one — head
        motion is small-amplitude (±0.1–0.3 rad) and a 0.12 rad deadband
-       froze it entirely (caught by the FBX loader regression). */
-    const radius = isFinger ? 0 : (boneName === 'head' || boneName === 'neck') ? 0.01 : 0.12;
+       froze it entirely (caught by the FBX loader regression). Fingers
+       get a small 0.04 rad one (round 2): round 1's 0 let every jittery
+       finger solve through, and the world-landmark solve jitters more
+       than the image-space one did; real finger motion is far larger
+       than 0.04 rad per solve, so responsiveness is unaffected. */
+    const radius = isFinger ? 0.04 : (boneName === 'head' || boneName === 'neck') ? 0.01 : 0.12;
     if (m < radius) { logWrite(boneName, { held: 1 }); return; } // solver noise — hold the accepted pose
     const isArm = /UpperArm|LowerArm|Hand$/.test(boneName);
     const cap = isFinger ? 0.6 : isArm ? 0.5 : 0.85;
@@ -522,16 +586,55 @@ function setTargetRotation(rig, boneName, rotation, dampener = 1, tau = 0.08) {
   _e.set(nx, ny, nz);
   _q.setFromEuler(_e);
   const prev = rig.targets.get(boneName);
-  if (prev) { prev.q.copy(_q); prev.tau = tau; } else rig.targets.set(boneName, { q: _q.clone(), tau });
+  if (prev) {
+    /* keep the previous target + write times: applyTargets uses them to
+       coast (velocity-extrapolate) through brief detection gaps */
+    prev.pq.copy(prev.q); prev.pt = prev.t;
+    prev.q.copy(_q); prev.tau = tau; prev.t = nowMs; prev.part = writePart;
+  } else {
+    rig.targets.set(boneName, { q: _q.clone(), pq: _q.clone(), tau, t: nowMs, pt: nowMs, part: writePart });
+  }
 }
 
+const _dq = new THREE.Quaternion(), _dq2 = new THREE.Quaternion(), _qc = new THREE.Quaternion(), _qIdent = new THREE.Quaternion();
 /* Ease every bone / expression / the hips / the gaze toward the latest
    targets. Runs once per animation frame, so the character moves at the
-   display's refresh rate with interpolation between inference results. */
+   display's refresh rate with interpolation between inference results.
+   ROUND 2 COASTING: while a bone's part is present-but-in-a-gap (no new
+   solve for >40ms, not yet declared lost), the target is extrapolated
+   along its last measured rotational velocity — capped at 0.35 rad and
+   exponentially decayed, so it settles back onto the held pose and can
+   NEVER wander or invent motion on a still/frozen input (where the
+   measured velocity is ~0 anyway). */
 function applyTargets(rig, dt) {
+  const nowMs = performance.now();
   for (const [boneName, tgt] of rig.targets) {
     const node = rig.getBone(boneName);
-    if (node) node.quaternion.slerp(tgt.q, easeK(dt, tgt.tau));
+    if (!node) continue;
+    let goal = tgt.q;
+    const part = tgt.part;
+    if (part && part !== 'rest' && tgt.t && tgt.pt && tgt.t > tgt.pt && partPresent(part, nowMs)) {
+      const gapMs = nowMs - tgt.t;
+      if (gapMs > 40) {
+        const dtPrev = (tgt.t - tgt.pt) / 1000;
+        if (dtPrev > 0.01 && dtPrev < 2) {
+          _dq.copy(tgt.pq).invert().multiply(tgt.q);
+          if (_dq.w < 0) { _dq.x *= -1; _dq.y *= -1; _dq.z *= -1; _dq.w *= -1; }
+          const ang = 2 * Math.acos(Math.max(-1, Math.min(1, _dq.w)));
+          if (ang > 1e-4 && ang < 1.2) {
+            const gapS = gapMs / 1000;
+            const f = Math.min(gapS / dtPrev, 1.0) * Math.exp(-gapS / 0.45);
+            const ext = Math.min(ang * f, 0.35);
+            if (ext > 0.002) {
+              _dq2.copy(_qIdent).slerp(_dq, ext / ang);
+              _qc.copy(tgt.q).multiply(_dq2);
+              goal = _qc;
+            }
+          }
+        }
+      }
+    }
+    node.quaternion.slerp(goal, easeK(dt, tgt.tau));
   }
   if (rig.hipsTargetPos) {
     const hips = rig.getBone('hips');
@@ -565,13 +668,13 @@ for (const [limb, bones] of Object.entries(LIMB_BONES)) for (const b of bones) L
 /* gates: per-limb visibility verdicts from the pose landmarks. A gated-off
    limb's bones are simply not written — they hold their last good target
    instead of chasing hallucinated landmarks (the "moves on its own" bug). */
-function applyPose(rig, rp, gates) {
+function applyPose(rig, rp, gates, reject = null) {
   if (!rp) return;
-  writeSource = 'pose';
+  writeSource = 'pose'; writePart = 'pose';
   if (gates.torso) {
     setTargetRotation(rig, 'hips', rp.Hips?.rotation, 0.7, 0.09);
     setTargetRotation(rig, 'spine', rp.Spine, 0.45, 0.09);
-    setTargetRotation(rig, 'chest', rp.Chest, 0.3, 0.09);
+    setTargetRotation(rig, 'chest', rp.Chest, 0.25, 0.09); // Kalidokit demo dampener (research §3.3)
     // hips translation (rest-relative, damped + clamped, filtered)
     const rest = rig.restPos.get('hips');
     if (rest && rp.Hips?.position) {
@@ -588,17 +691,28 @@ function applyPose(rig, rp, gates) {
   for (const [kName, bone] of POSE_BONE_MAP) {
     const limb = LIMB_OF_BONE[bone];
     if (limb && !gates[limb]) continue;
+    if (reject && reject.has(bone)) continue; // 180° flip solve — dropped, previous target kept
     setTargetRotation(rig, bone, rp[kName], 1, 0.07);
   }
 }
 
-function applyHands(rig, riggedHand, sidePrefix) {
+/* Finger curl gain (research §4.3): Kalidokit under-reads flexion and
+   clamps finger z, so proximal/intermediate z is scaled up at the wrap
+   level (the vendored solver is never edited). */
+const FINGER_GAIN = { Proximal: 1.3, Intermediate: 1.3, Distal: 1.15, Metacarpal: 1.15 };
+function applyHands(rig, riggedHand, sidePrefix, rejectFingers = null) {
   if (!riggedHand) return;
-  writeSource = 'hands';
+  writeSource = 'hands'; writePart = sidePrefix === 'left' ? 'handL' : 'handR';
   for (const key of Object.keys(riggedHand)) {
     // Kalidokit keys look like "RightIndexProximal" — map to VRM "rightIndexProximal"
     const bone = key.charAt(0).toLowerCase() + key.slice(1);
-    if (bone.startsWith(sidePrefix)) setTargetRotation(rig, bone, riggedHand[key], 1, 0.06);
+    if (!bone.startsWith(sidePrefix)) continue;
+    const seg = /Proximal|Intermediate|Distal|Metacarpal/.exec(bone)?.[0];
+    if (rejectFingers && seg && rejectFingers.has(bone.replace(/(Proximal|Intermediate|Distal|Metacarpal)$/, ''))) continue;
+    let rot = riggedHand[key];
+    const gain = seg ? FINGER_GAIN[seg] : 1;
+    if (gain !== 1 && rot) rot = { x: rot.x || 0, y: rot.y || 0, z: (rot.z || 0) * gain };
+    setTargetRotation(rig, bone, rot, 1, 0.05);
   }
 }
 
@@ -615,6 +729,7 @@ const ALL_EXPRESSIONS = ['blink', 'blinkLeft', 'blinkRight', 'aa', 'ih', 'ee', '
   'noseSneerLeft', 'noseSneerRight', 'cheekPuff'];
 
 function applyFace(rig, channels, headRot) {
+  writePart = 'face';
   if (headRot) {
     setTargetRotation(rig, 'neck', headRot, 0.35, 0.09);
     setTargetRotation(rig, 'head', headRot, 0.75, 0.09);
@@ -659,8 +774,8 @@ function applyFace(rig, channels, headRot) {
 function neutralizeFace(rig) {
   for (const name of ALL_EXPRESSIONS) rig.setExprTarget(name, 0, 0.18);
   const prevN = rig.targets.get('neck'), prevH = rig.targets.get('head');
-  if (prevN) { prevN.q.identity(); prevN.tau = 0.15; rig.heldEulers.set('neck', [0, 0, 0]); }
-  if (prevH) { prevH.q.identity(); prevH.tau = 0.15; rig.heldEulers.set('head', [0, 0, 0]); }
+  if (prevN) { prevN.q.identity(); prevN.tau = 0.15; prevN.part = 'rest'; rig.heldEulers.set('neck', [0, 0, 0]); }
+  if (prevH) { prevH.q.identity(); prevH.tau = 0.15; prevH.part = 'rest'; rig.heldEulers.set('head', [0, 0, 0]); }
   if (rig.lookTarget) {
     if (!rig.lookPos) rig.lookPos = new THREE.Vector3();
     rig.lookPos.set(0, 1.45, 2.5);
@@ -688,7 +803,8 @@ function setRestTarget(rig, boneName, tau = 0.3) {
   _q.setFromEuler(_e);
   rig.heldEulers.set(boneName, [_e.x, _e.y, _e.z]); // keep the hold/cap reference in sync
   const prev = rig.targets.get(boneName);
-  if (prev) { prev.q.copy(_q); prev.tau = tau; } else rig.targets.set(boneName, { q: _q.clone(), tau });
+  if (prev) { prev.q.copy(_q); prev.tau = tau; prev.part = 'rest'; prev.t = performance.now(); }
+  else rig.targets.set(boneName, { q: _q.clone(), pq: _q.clone(), tau, t: performance.now(), pt: performance.now(), part: 'rest' });
 }
 function restTargets(rig, bones = null) {
   if (bones) { for (const name of bones) setRestTarget(rig, name); return; }
@@ -712,36 +828,66 @@ async function createLandmarkers(delegate) {
     baseOptions: { modelAssetPath: url, delegate },
     runningMode: 'VIDEO', ...extra,
   });
-  const [p, f, h] = await Promise.all([
-    mk(PoseLandmarker, MODEL_URLS.pose, { numPoses: 1 }),
+  /* Round 2 (MOCAP-RESEARCH §2.1): explicit confidences. Detection stays
+     0.5, but PRESENCE/TRACKING drop to 0.4 — that pair decides how long an
+     already-found person is held onto, which is exactly where Baqer's
+     dropouts came from (defaults silently gave up at 0.5). */
+  /* Pose FULL first (§2.4): the lite model's visibility scores are the
+     least reliable of the three variants (Google mAP 45.0 vs 62.6) and
+     our limb gates run on those scores. Full at the 640px inference size
+     is the default candidate; lite remains the automatic fallback. */
+  let p = null;
+  try {
+    p = await mk(PoseLandmarker, MODEL_URLS.poseFull, {
+      numPoses: 1, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4,
+    });
+    window.__MIRROR.poseModel = 'full';
+  } catch (e) {
+    console.warn('pose FULL failed, falling back to lite:', e);
+    p = await mk(PoseLandmarker, MODEL_URLS.pose, {
+      numPoses: 1, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4,
+    });
+    window.__MIRROR.poseModel = 'lite';
+  }
+  const [f, h] = await Promise.all([
     mk(FaceLandmarker, MODEL_URLS.face, {
       numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
+      minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.4, minTrackingConfidence: 0.4,
     }),
-    mk(HandLandmarker, MODEL_URLS.hand, { numHands: 2 }),
+    mk(HandLandmarker, MODEL_URLS.hand, {
+      numHands: 2, minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.4, minTrackingConfidence: 0.4,
+    }),
   ]);
   return { p, f, h };
 }
 
 async function initTracking() {
+  let webgl2 = false;
+  try { webgl2 = !!document.createElement('canvas').getContext('webgl2'); } catch (e) { /* no webgl2 */ }
+  window.__MIRROR.delegateInfo = { requested: 'GPU', webgl2 };
   try {
     ({ p: poseLandmarker, f: faceLandmarker, h: handLandmarker } = await createLandmarkers('GPU'));
     window.__MIRROR.delegate = 'GPU';
   } catch (e) {
     console.warn('GPU delegate failed, falling back to CPU:', e);
+    window.__MIRROR.delegateInfo.requested = 'CPU-fallback';
     ({ p: poseLandmarker, f: faceLandmarker, h: handLandmarker } = await createLandmarkers('CPU'));
     window.__MIRROR.delegate = 'CPU';
   }
 }
 
-/* Inference works on a copy capped at 640px wide: the landmark models
-   internally resize to ~256px anyway, so full-res frames only burn
-   copy/upload time. The CAPTURE itself is untouched (1080p60 as the
-   phone delivers it) and the PiP preview shows the original stream. */
+/* Inference works on a copy whose LONG side is capped at 640px
+   (MOCAP-RESEARCH §1.1: XR Animator hard-codes 640x480-class mobile
+   inference; the landmark models internally resize to ~256px anyway, so
+   bigger frames only burn copy/upload time — a portrait 1080x1920 frame
+   now infers at 360x640 instead of 640x1138). The CAPTURE itself is
+   untouched (1080p60 as the phone delivers it) and the PiP preview shows
+   the original stream. */
 const INFER_MAX_W = 640;
 function drawFlippedFrame() {
   const w0 = sourceVideo.videoWidth, h0 = sourceVideo.videoHeight;
   if (!w0) return false;
-  const s = Math.min(1, INFER_MAX_W / w0);
+  const s = Math.min(1, INFER_MAX_W / Math.max(w0, h0));
   const w = Math.max(2, Math.round(w0 * s)), h = Math.max(2, Math.round(h0 * s));
   if (flipCanvas.width !== w || flipCanvas.height !== h) { flipCanvas.width = w; flipCanvas.height = h; }
   flipCtx.save();
@@ -779,6 +925,9 @@ const trackState = {
   vis: { torso: 0, leftArm: 0, rightArm: 0, leftLeg: 0, rightLeg: 0 },
   raw: { jawOpen: 0, eyeBlinkLeft: 0, mouthSmile: 0, browInnerUp: 0 },
   faceNeutral: true, fullRest: true,
+  handFallbackAt: { left: 0, right: 0 },
+  wristVis: { left: 0, right: 0 },
+  lmPose: null, lmFace: null, lmHands: { left: null, right: null },
 };
 const faceFilters = new FilterBank();
 /* Emotion channels additionally pass a HOLD: a filtered value that stays
@@ -826,6 +975,107 @@ function staleMs(kind, base) {
   return Math.min(20000, Math.max(base, 2.5 * (stepIntervalEMA[kind] || 0)));
 }
 
+/* ============================================================
+   ROUND 2 — PRESENCE, COASTING, FLIP REJECTION (MOCAP-RESEARCH)
+   A part (pose / face / each hand) is only declared LOST after a
+   sustained absence: lostAfterMs scales with the part's real step
+   interval on this device, floored at 650ms (research §2.2 + Baqer's
+   "مجرد شكلي يطلع فورا يلتقط"). During the grace window the part is
+   PRESENT-but-coasting: badges stay on (no flicker), targets coast on
+   their last measured velocity and decay back to the held pose
+   (applyTargets), and nothing relaxes to rest. On re-acquisition the
+   blend-in is slowed for ~160ms instead of snapping.
+   ============================================================ */
+const presence = {
+  seen: { pose: 0, face: 0, handL: 0, handR: 0 },
+  reacq: { pose: 0, face: 0, handL: 0, handR: 0 },
+};
+const PART_STEP = { pose: 'pose', face: 'face', handL: 'hands', handR: 'hands' };
+function lostAfterMs(part) {
+  const ema = stepIntervalEMA[PART_STEP[part]] || 0;
+  if (!ema) return 1200;
+  return Math.min(20000, Math.max(650, 2.2 * ema));
+}
+function partPresent(part, nowMs) {
+  return presence.seen[part] > 0 && (nowMs - presence.seen[part]) <= lostAfterMs(part);
+}
+function partCoasting(part, nowMs) {
+  return partPresent(part, nowMs) && (nowMs - presence.seen[part]) > 120;
+}
+function markSeen(part, nowMs) {
+  const prev = presence.seen[part];
+  if (prev > 0 && (nowMs - prev) > lostAfterMs(part)) presence.reacq[part] = nowMs + 160;
+  presence.seen[part] = nowMs;
+}
+/* Which part the current apply* call is writing for — recorded on each
+   target entry so applyTargets knows whether it may coast. */
+let writePart = 'pose';
+
+/* Flip rejection (research §3.2, AIRI): if a bone's newly solved
+   DIRECTION (joint->joint, world space) nearly reverses the last
+   accepted one (dot < -0.2), the solve is a 180° flip — reject it
+   outright instead of filtering it, because filtering a flip walks the
+   bone through the wrong path and reads as "random" motion. */
+const prevDirs = { pose: {}, handL: {}, handR: {} };
+function dirReject(store, key, a, b) {
+  if (!a || !b) return false;
+  const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+  const len = Math.hypot(dx, dy, dz);
+  if (len < 1e-6) return false;
+  const cur = [dx / len, dy / len, dz / len];
+  const prev = store[key];
+  if (prev) {
+    const dot = prev[0] * cur[0] + prev[1] * cur[1] + prev[2] * cur[2];
+    if (dot < -0.2) { window.__MIRROR.flipRejections++; return true; }
+  }
+  store[key] = cur;
+  return false;
+}
+const POSE_DIR_BONES = {
+  leftUpperArm: [11, 13], leftLowerArm: [13, 15], leftHand: [15, 19],
+  rightUpperArm: [12, 14], rightLowerArm: [14, 16], rightHand: [16, 20],
+  leftUpperLeg: [23, 25], leftLowerLeg: [25, 27], leftFoot: [27, 31],
+  rightUpperLeg: [24, 26], rightLowerLeg: [26, 28], rightFoot: [28, 32],
+};
+
+/* Pose-keypoint finger fallback (round 2): when the hand landmarker has
+   lost a hand but the pose model still sees that arm, keep the fingers
+   posed from the pose hand keypoints instead of easing to rest. The
+   pose model gives only wrist/pinky/index/thumb points, so this is an
+   OPENNESS estimate (mean wrist->fingertip distance relative to forearm
+   length), written as uniform finger curl — coarse, but the hand stays
+   posed and roughly right instead of dying. The hand landmarker takes
+   over again the moment it re-acquires the hand. */
+const FINGER_NAMES = ['Index', 'Middle', 'Ring', 'Little'];
+const fbState = { left: null, right: null };
+function applyPoseFingerFallback(rig, side, world) {
+  const L = side === 'left';
+  const W = world[L ? 15 : 16], E = world[L ? 13 : 14];
+  const tips = [world[L ? 17 : 18], world[L ? 19 : 20], world[L ? 21 : 22]]; // pinky, index, thumb
+  if (!W || !E || tips.some((p) => !p)) return;
+  const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  const forearm = d(E, W);
+  if (forearm < 1e-4) return;
+  const openness = (d(W, tips[0]) + d(W, tips[1]) + d(W, tips[2])) / 3 / forearm;
+  const curl = Math.max(0, Math.min(1, (0.62 - openness) / (0.62 - 0.25)));
+  /* Stillness guard: pose hand keypoints are the model's least stable
+     landmarks — on a still hand their jitter must not become finger
+     motion. The fallback rewrites fingers ONLY when the curl ESTIMATE
+     itself decisively changed (>= 0.12); hand translation alone never
+     rewrites fingers. */
+  const prev = fbState[side];
+  if (prev && Math.abs(curl - prev.curl) < 0.12) return;
+  fbState[side] = { curl };
+  const sign = L ? 1 : -1; // measured euler convention: left curls +z, right -z
+  writePart = L ? 'handL' : 'handR';
+  for (const f of FINGER_NAMES) {
+    setTargetRotation(rig, side + f + 'Proximal', { x: 0, y: 0, z: sign * curl * 0.85 }, 1, 0.09);
+    setTargetRotation(rig, side + f + 'Intermediate', { x: 0, y: 0, z: sign * curl * 0.7 }, 1, 0.09);
+    setTargetRotation(rig, side + f + 'Distal', { x: 0, y: 0, z: sign * curl * 0.5 }, 1, 0.09);
+  }
+  setTargetRotation(rig, side + 'ThumbProximal', { x: 0, y: 0, z: sign * curl * 0.5 }, 1, 0.09);
+}
+
 function runPoseStep(now) {
   noteStep('pose', now);
   const t0 = performance.now();
@@ -833,8 +1083,14 @@ function runPoseStep(now) {
     const res = poseLandmarker.detectForVideo(flipCanvas, now);
     if (res?.landmarks?.length && res?.worldLandmarks?.length) {
       trackState.poseFound = true; trackState.lastPoseAt = now; trackState.fullRest = false;
+      markSeen('pose', now);
       window.__MIRROR.counts.pose++;
       const lm = res.landmarks[0];
+      trackState.lmPose = lm;
+      trackState.wristVis = {
+        left: typeof lm[15]?.visibility === 'number' ? lm[15].visibility : 0,
+        right: typeof lm[16]?.visibility === 'number' ? lm[16].visibility : 0,
+      };
       const vis = (i) => (lm[i] && typeof lm[i].visibility === 'number') ? lm[i].visibility : 1;
       const v = {
         torso: Math.min(vis(11), vis(12), vis(23), vis(24)),
@@ -844,16 +1100,20 @@ function runPoseStep(now) {
         rightLeg: Math.min(vis(24), vis(26), vis(28)),
       };
       trackState.vis = v;
-      /* Hysteresis: a limb opens at >= 0.58 visibility and closes below
-         0.45 — borderline limbs (crossed arms sit right at ~0.5) must not
-         flicker the gate open/closed between solves. */
+      /* Hysteresis (research §2.3: per-landmark gate at 0.5 with the
+         parent->child cascade — the limb value here is the MINIMUM over
+         the limb's joints, which IS the cascade, and the leg minimum
+         includes the ankle, which is AIRI's ankle rule): a limb opens at
+         >= 0.5 visibility and closes below 0.4 — borderline limbs
+         (crossed arms sit right at ~0.5) must not flicker the gate
+         open/closed between solves. */
       if (!trackState.gateOpen) trackState.gateOpen = { torso: false, leftArm: false, rightArm: false, leftLeg: false, rightLeg: false };
       const go = trackState.gateOpen;
       const hyst = (key, val, openAt, closeBelow) => { go[key] = go[key] ? val >= closeBelow : val >= openAt; return go[key]; };
       const gates = {
         torso: hyst('torso', v.torso, VIS_TORSO_MIN, 0.32),
-        leftArm: hyst('leftArm', v.leftArm, 0.58, 0.45), rightArm: hyst('rightArm', v.rightArm, 0.58, 0.45),
-        leftLeg: hyst('leftLeg', v.leftLeg, 0.58, 0.45), rightLeg: hyst('rightLeg', v.rightLeg, 0.58, 0.45),
+        leftArm: hyst('leftArm', v.leftArm, 0.5, 0.4), rightArm: hyst('rightArm', v.rightArm, 0.5, 0.4),
+        leftLeg: hyst('leftLeg', v.leftLeg, 0.5, 0.4), rightLeg: hyst('rightLeg', v.rightLeg, 0.5, 0.4),
       };
       trackState.gates = gates;
       for (const limb of Object.keys(trackState.limbSeenAt)) {
@@ -917,12 +1177,32 @@ function runPoseStep(now) {
       for (const k of Object.keys(gates)) effGates[k] = gates[k] && !still[k];
       const rig = currentRig;
       if (rig) {
+        /* Flip rejection (research §3.2): directions from the world
+           landmarks; a near-reversed bone direction drops that bone's
+           write for this solve. */
+        const reject = new Set();
+        for (const [bone, [ia, ib]] of Object.entries(POSE_DIR_BONES)) {
+          if (dirReject(prevDirs.pose, bone, world[ia], world[ib])) reject.add(bone);
+        }
         const rp = Kalidokit.Pose.solve(res.worldLandmarks[0], res.landmarks[0], {
           runtime: 'mediapipe',
           imageSize: { width: flipCanvas.width, height: flipCanvas.height },
           enableLegs: true,
         });
-        if (rp) applyPose(rig, rp, effGates);
+        if (rp) applyPose(rig, rp, effGates, reject);
+        /* Hands the hand-landmarker has lost but pose still sees: keep
+           their fingers posed from pose keypoints. The supervision
+           timestamp refreshes on EVERY such pose step (not only when
+           the fallback writes) so updateStaleness never relaxes a
+           supervised hand to rest — that relax/rewrite cycle was itself
+           a finger-oscillation source on borderline hands. */
+        for (const side of ['left', 'right']) {
+          const part = side === 'left' ? 'handL' : 'handR';
+          if (!partPresent(part, now) && gates[side + 'Arm']) {
+            trackState.handFallbackAt[side] = now;
+            applyPoseFingerFallback(rig, side, world);
+          }
+        }
       }
     } else { trackState.poseFound = false; trackState.prevWorld = null; trackState.prevImg = null; }
   } catch (e) { /* transient inference errors are non-fatal */ }
@@ -937,6 +1217,8 @@ function runFaceStep(now) {
     if (res?.faceLandmarks?.length) {
       trackState.faceFound = true; trackState.lastFaceAt = now;
       trackState.faceNeutral = false; trackState.fullRest = false;
+      markSeen('face', now);
+      trackState.lmFace = res.faceLandmarks[0];
       window.__MIRROR.counts.face++;
       const bs = blendDict(res);
       trackState.raw = {
@@ -1006,11 +1288,33 @@ function runHandStep(now) {
         seen[key] = true;
         trackState.handSeenAt[key] = now;
         trackState.handRelaxed[key] = false;
+        markSeen(key === 'left' ? 'handL' : 'handR', now);
+        trackState.lmHands[key] = res.landmarks[i];
         if (rig) {
-          /* Position-stillness hold for hands too: if this hand's joints
-             (world landmarks) did not move, its finger targets are not
-             rewritten — a resting hand's fingers cannot crawl. */
           const hw = res.worldLandmarks?.[i];
+          /* THE round-2 hand fix (research §3.1): Kalidokit's Hand.solve
+             is a 3D solver — feed it the WORLD landmarks like the pose.
+             Round 1 fed it the normalized IMAGE landmarks even though
+             worldLandmarks was already fetched here, so every finger and
+             wrist angle was computed in distorted image space. */
+          const riggedHand = hw ? Kalidokit.Hand.solve(hw, side) : null;
+          /* Flip rejection for the wrist + each finger's proximal bone. */
+          const part = key === 'left' ? 'handL' : 'handR';
+          let wristRejected = false;
+          const rejectFingers = new Set();
+          if (hw && hw.length >= 21) {
+            if (dirReject(prevDirs[part], 'wrist', hw[0], hw[9])) wristRejected = true;
+            const FDIR = { Thumb: [1, 2], Index: [5, 6], Middle: [9, 10], Ring: [13, 14], Little: [17, 18] };
+            for (const [fname, [ia, ib]] of Object.entries(FDIR)) {
+              if (dirReject(prevDirs[part], fname, hw[ia], hw[ib])) rejectFingers.add(key + fname);
+            }
+          }
+          /* Position-stillness hold for hands too: if this hand's joints
+             (world landmarks, fingertips included) did not move, its
+             finger targets are not rewritten — a resting hand's fingers
+             cannot crawl. Round 2: the threshold scales with the hand
+             step's real cadence (research §4.4) so slow intentional
+             motion at low cadence still registers as movement. */
           const prevHW = trackState.prevHandWorld?.[key];
           let handStill = false;
           if (hw && prevHW && hw.length >= 21 && prevHW.length >= 21) {
@@ -1018,21 +1322,26 @@ function runHandStep(now) {
             for (const j of [0, 4, 8, 12, 16, 20]) {
               m = Math.max(m, Math.hypot(hw[j].x - prevHW[j].x, hw[j].y - prevHW[j].y, hw[j].z - prevHW[j].z));
             }
-            /* same 2-solve release confirmation as the body hold */
             if (!trackState.handMoveRun) trackState.handMoveRun = { left: 0, right: 0 };
             if (!trackState.handStillRun) trackState.handStillRun = { left: 0, right: 0 };
-            if (m < 0.02) { trackState.handStillRun[key]++; trackState.handMoveRun[key] = 0; }
+            const effThresh = Math.min(0.035, Math.max(0.012, 0.02 * ((stepIntervalEMA.hands || 110) / 110)));
+            if (m < effThresh) { trackState.handStillRun[key]++; trackState.handMoveRun[key] = 0; }
             else { trackState.handMoveRun[key]++; if (trackState.handMoveRun[key] >= 2) trackState.handStillRun[key] = 0; }
             handStill = trackState.handStillRun[key] > 0;
+            /* NOTE: no rotation-based override of this hold. Fingertip
+               POSITIONS are the ground truth — a real 0.4 rad finger
+               curl moves the fingertip ~3-4cm, far above the threshold,
+               and the 2-solve moveRun releases the hold for it. The
+               world-landmark rotation solve, by contrast, swings ±0.4
+               rad on a FROZEN frame (measured in the sandbox) while the
+               fingertip positions sit still; an override keyed on the
+               solved rotation let exactly that jitter through. */
           }
           if (hw) {
             if (!trackState.prevHandWorld) trackState.prevHandWorld = {};
             trackState.prevHandWorld[key] = hw.map((p) => ({ x: p.x, y: p.y, z: p.z }));
           }
-          if (!handStill) {
-            const riggedHand = Kalidokit.Hand.solve(res.landmarks[i], side);
-            applyHands(rig, riggedHand, key);
-          }
+          if (!handStill && riggedHand && !wristRejected) applyHands(rig, riggedHand, key, rejectFingers);
         }
       }
     }
@@ -1066,13 +1375,19 @@ function updateStaleness(rig, nowMs) {
     }
   }
   for (const side of ['left', 'right']) {
+    /* The pose-keypoint finger fallback also keeps a lost hand posed —
+       while it is writing, the hand must not relax to rest. */
     if (!trackState.handRelaxed[side] && trackState.handSeenAt[side] > 0
-        && nowMs - trackState.handSeenAt[side] > staleMs('hands', 900)) {
+        && nowMs - trackState.handSeenAt[side] > staleMs('hands', 900)
+        && nowMs - trackState.handFallbackAt[side] > staleMs('pose', 900)) {
       restTargets(rig, handBonesOf(side));
       trackState.handRelaxed[side] = true;
     }
   }
-  if (!trackState.faceNeutral && trackState.lastFaceAt > 0 && nowMs - trackState.lastFaceAt > staleMs('face', 350)) {
+  /* Round 2: the face neutralizes only once it is declared lost under
+     the presence rule (>=650ms of absence) — during the grace window the
+     expression HOLDS instead of snapping to neutral on one empty step. */
+  if (!trackState.faceNeutral && trackState.lastFaceAt > 0 && nowMs - trackState.lastFaceAt > staleMs('face', 650)) {
     neutralizeFace(rig);
     channelHold.clear();
     trackState.faceNeutral = true;
@@ -1092,6 +1407,9 @@ function buildSample() {
   latestSample = {
     t: Math.round(nowMs),
     poseFound: trackState.poseFound, faceFound: trackState.faceFound,
+    posePresent: partPresent('pose', nowMs), facePresent: partPresent('face', nowMs),
+    handLPresent: partPresent('handL', nowMs), handRPresent: partPresent('handR', nowMs),
+    poseCoasting: partCoasting('pose', nowMs), faceCoasting: partCoasting('face', nowMs),
     handsFound: (trackState.handFound.left ? 1 : 0) + (trackState.handFound.right ? 1 : 0),
     handSides: { ...trackState.handFound }, // verdict of the most recent hand run, per side
     handScores: trackState.handScores || null,
@@ -1140,30 +1458,165 @@ let lastBadgeUpdate = 0, lastSamplePush = 0, autoBlinkAt = 0, nextBlink = 2000;
 const renderTimes = [], inferTimes = [];
 let runStartedAt = 0;
 
+/* Round 2 budget (research §1.2/§1.4): pose is protected at the top
+   cadence at EVERY level; face/hands are staggered lower and shed first
+   when the device is loaded. No project runs all three models at full
+   rate on a phone — pose ~30Hz + face/hands ~15Hz + render-rate
+   interpolation is the proven shape (XR Animator / AIRI). */
 const SCHEDULES = [
   ['pose', 'face', 'pose', 'hands'],                    // headroom: pose 1/2, face 1/4, hands 1/4
-  ['pose', 'face', 'hands'],                            // balanced: each 1/3
-  ['pose', 'face', 'pose', 'hands', 'pose', 'pose'],    // loaded: pose protected, face/hands shed
+  ['pose', 'face', 'pose', 'hands', 'pose'],            // balanced: pose 3/5
+  ['pose', 'pose', 'face', 'pose', 'hands', 'pose'],    // loaded: pose 2/3, face/hands shed
 ];
-let schedLevel = 1, schedIdx = 0, stepCostEMA = 16, stepsSinceEval = 0;
+let schedLevel = 0, schedIdx = 0, stepCostEMA = 16, stepsSinceEval = 0;
 function nextModel() {
   const pat = SCHEDULES[schedLevel];
-  const m = pat[schedIdx % pat.length];
+  let m = pat[schedIdx % pat.length];
   schedIdx++;
+  /* Wrist gating (research §4.2): if the pose step shows both wrists
+     out of frame and no hand is currently tracked, a hand step would
+     almost surely find nothing — spend that tick on the face instead. */
+  if (m === 'hands' && trackState.lastPoseAt > 0
+      && !partPresent('handL', performance.now()) && !partPresent('handR', performance.now())
+      && trackState.wristVis.left < 0.35 && trackState.wristVis.right < 0.35) {
+    m = 'face';
+  }
   return m;
 }
 
 const rateOf = (times, nowMs) => { const cut = nowMs - 1000; let n = 0; for (const t of times) if (t >= cut) n++; return n; };
+
+/* ============================================================
+   SKELETON OVERLAY (Baqer's request, round 2): the tracking skeleton
+   drawn on the camera PiP — pose connections + hand connections + face
+   oval — from the SAME landmark stream that drives the character
+   (the flipped inference frame, which matches the mirrored PiP). It is
+   honest by construction: a part that is coasting through a gap is
+   drawn DIMMED, and a part declared lost is not drawn at all.
+   ============================================================ */
+const POSE_CONNECTIONS_FALLBACK = [[0, 1], [1, 2], [2, 3], [3, 7], [0, 4], [4, 5], [5, 6], [6, 8], [9, 10], [11, 12], [11, 13], [13, 15], [15, 17], [15, 19], [15, 21], [17, 19], [12, 14], [14, 16], [16, 18], [16, 20], [16, 22], [18, 20], [11, 23], [12, 24], [23, 24], [23, 25], [24, 26], [25, 27], [26, 28], [27, 29], [28, 30], [29, 31], [30, 32], [27, 31], [28, 32]];
+const HAND_CONNECTIONS_FALLBACK = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]];
+const FACE_OVAL_IDX = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+let skelOn = true;
+function drawSkeleton() {
+  if (!skelCtx) return;
+  const cw = skelCanvas.clientWidth, ch = skelCanvas.clientHeight;
+  if (!skelOn || pipWrap.hidden || !cw || !ch || !sourceVideo || !sourceVideo.videoWidth) {
+    if (skelCanvas.width) skelCtx.clearRect(0, 0, skelCanvas.width, skelCanvas.height);
+    return;
+  }
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const W = Math.round(cw * dpr), H = Math.round(ch * dpr);
+  if (skelCanvas.width !== W || skelCanvas.height !== H) { skelCanvas.width = W; skelCanvas.height = H; }
+  const vw = sourceVideo.videoWidth, vh = sourceVideo.videoHeight;
+  const scale = Math.max(cw / vw, ch / vh), dw = vw * scale, dh = vh * scale;
+  const ox = (cw - dw) / 2, oy = (ch - dh) / 2;
+  const X = (p) => ox + p.x * dw, Y = (p) => oy + p.y * dh;
+  skelCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  skelCtx.clearRect(0, 0, cw, ch);
+  const nowMs = performance.now();
+  const alphaFor = (part) => !partPresent(part, nowMs) ? 0 : (partCoasting(part, nowMs) ? 0.32 : 0.95);
+  const drawSet = (lm, conns, color, dotR) => {
+    skelCtx.strokeStyle = color; skelCtx.fillStyle = color; skelCtx.lineWidth = 1.8;
+    skelCtx.beginPath();
+    for (const c of conns) {
+      // MediaPipe connection lists are {start, end} objects; our fallbacks are [a, b] pairs
+      const a = Array.isArray(c) ? c[0] : c.start, b = Array.isArray(c) ? c[1] : c.end;
+      if (!lm[a] || !lm[b]) continue;
+      skelCtx.moveTo(X(lm[a]), Y(lm[a])); skelCtx.lineTo(X(lm[b]), Y(lm[b]));
+    }
+    skelCtx.stroke();
+    skelCtx.beginPath();
+    for (const p of lm) { if (!p) continue; skelCtx.moveTo(X(p) + dotR, Y(p)); skelCtx.arc(X(p), Y(p), dotR, 0, 6.2832); }
+    skelCtx.fill();
+  };
+  const pa = alphaFor('pose');
+  if (pa > 0 && trackState.lmPose) {
+    skelCtx.globalAlpha = pa;
+    drawSet(trackState.lmPose, PoseLandmarker.POSE_CONNECTIONS || POSE_CONNECTIONS_FALLBACK, '#8dff2e', 2.1);
+  }
+  for (const side of ['left', 'right']) {
+    const a = alphaFor(side === 'left' ? 'handL' : 'handR');
+    if (a > 0 && trackState.lmHands[side]) {
+      skelCtx.globalAlpha = a;
+      drawSet(trackState.lmHands[side], HandLandmarker.HAND_CONNECTIONS || HAND_CONNECTIONS_FALLBACK, '#ffe93d', 1.6);
+    }
+  }
+  const fa = alphaFor('face');
+  if (fa > 0 && trackState.lmFace) {
+    skelCtx.globalAlpha = fa;
+    skelCtx.strokeStyle = '#8dff2e'; skelCtx.fillStyle = '#ffe93d'; skelCtx.lineWidth = 1.2;
+    skelCtx.beginPath();
+    FACE_OVAL_IDX.forEach((idx, i) => {
+      const p = trackState.lmFace[idx]; if (!p) return;
+      if (i === 0) skelCtx.moveTo(X(p), Y(p)); else skelCtx.lineTo(X(p), Y(p));
+    });
+    skelCtx.closePath(); skelCtx.stroke();
+    skelCtx.beginPath();
+    for (const idx of [1, 33, 263, 61, 291, 159, 386, 145, 374]) {
+      const p = trackState.lmFace[idx]; if (!p) continue;
+      skelCtx.moveTo(X(p) + 1.4, Y(p)); skelCtx.arc(X(p), Y(p), 1.4, 0, 6.2832);
+    }
+    skelCtx.fill();
+  }
+  skelCtx.globalAlpha = 1;
+}
+
+/* Inference runs in its OWN loop (round 2), not inside the render rAF:
+   a slow landmarker can no longer stall rendering OR delay the other
+   models behind the frame clock, and steps run back-to-back at the
+   device's real inference rate. (Google's recommended end-state is web
+   workers — research §1.2 — flagged as the structural next step, not
+   this round.) */
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+async function stepLoop() {
+  for (;;) {
+    if (running && poseLandmarker && sourceVideo && sourceVideo.readyState >= 2 && !sourceVideo.paused) {
+      const nowMs = performance.now();
+      if (!runStartedAt) runStartedAt = nowMs;
+      window.__MIRROR.runSeconds = (nowMs - runStartedAt) / 1000;
+      if (drawFlippedFrame()) {
+        const model = nextModel();
+        const stepT0 = performance.now();
+        const ts = Math.max(performance.now(), lastTs + 1);
+        lastTs = ts;
+        if (model === 'pose') runPoseStep(ts);
+        else if (model === 'face') runFaceStep(ts);
+        else runHandStep(ts);
+        const stepMs = performance.now() - stepT0;
+        stepCostEMA = stepCostEMA * 0.95 + stepMs * 0.05;
+        if (++stepsSinceEval >= 24) { // faster level evaluation than round 1's 90 steps
+          stepsSinceEval = 0;
+          if (stepCostEMA > 26 && schedLevel < 2) schedLevel++;
+          else if (stepCostEMA < 13 && schedLevel > 0) schedLevel--;
+        }
+        inferTimes.push(performance.now());
+        while (inferTimes.length && inferTimes[0] < performance.now() - 1500) inferTimes.shift();
+        /* ALWAYS yield to the event loop between steps — an inference
+           loop that never awaits would starve timers, rAF and the video
+           element itself and freeze the whole page. */
+        await sleepMs(stepMs < 4 ? 2 : 0);
+        continue;
+      }
+    }
+    await sleepMs(120);
+  }
+}
 function updateBadges() {
   const nowMs = performance.now();
-  const handOn = (side) => trackState.handFound[side] && (nowMs - trackState.handSeenAt[side] < staleMs('hands', 1600));
-  setBadge(badgeBody, trackState.poseFound ? 'الجسم: يُتتبَّع ✔' : 'الجسم: غير ظاهر', trackState.poseFound);
-  setBadge(badgeFace, trackState.faceFound ? 'الوجه: يُتتبَّع ✔' : 'الوجه: غير ظاهر', trackState.faceFound);
-  setBadge(badgeHandR, handOn('right') ? 'اليد اليمنى: تُتتبَّع ✔' : 'اليد اليمنى: غير ظاهرة', handOn('right'));
-  setBadge(badgeHandL, handOn('left') ? 'اليد اليسرى: تُتتبَّع ✔' : 'اليد اليسرى: غير ظاهرة', handOn('left'));
-  setBadge(badgeFps, `عرض ${rateOf(renderTimes, nowMs)} · تتبع ${rateOf(inferTimes, nowMs)} إطار/ث`, null);
-  const anyRecent = (nowMs - Math.max(trackState.lastPoseAt, trackState.lastFaceAt)) < 1600;
-  setStatus(anyRecent ? 'الشخصية تقلّدك الآن 🪞' : 'الكاميرا شغّالة — قرّب بوجهك وجسمك للكاميرا');
+  /* Badges read the PRESENCE state (round 2), not the raw per-step
+     verdict — a single empty step no longer flips a badge off, which
+     was the visible flicker in Baqer's recording. A badge turns off
+     only when the part is truly declared lost (sustained absence). */
+  const bodyOn = partPresent('pose', nowMs), faceOn = partPresent('face', nowMs);
+  const handROn = partPresent('handR', nowMs), handLOn = partPresent('handL', nowMs);
+  setBadge(badgeBody, bodyOn ? 'الجسم: يُتتبَّع ✔' : 'الجسم: غير ظاهر', bodyOn);
+  setBadge(badgeFace, faceOn ? 'الوجه: يُتتبَّع ✔' : 'الوجه: غير ظاهر', faceOn);
+  setBadge(badgeHandR, handROn ? 'اليد اليمنى: تُتتبَّع ✔' : 'اليد اليمنى: غير ظاهرة', handROn);
+  setBadge(badgeHandL, handLOn ? 'اليد اليسرى: تُتتبَّع ✔' : 'اليد اليسرى: غير ظاهرة', handLOn);
+  const dlg = window.__MIRROR.delegate ? ` · ${window.__MIRROR.delegate}` : '';
+  setBadge(badgeFps, `عرض ${rateOf(renderTimes, nowMs)} · تتبع ${rateOf(inferTimes, nowMs)} إطار/ث${dlg}`, null);
+  setStatus((bodyOn || faceOn) ? 'الشخصية تقلّدك الآن 🪞' : 'الكاميرا شغّالة — قرّب بوجهك وجسمك للكاميرا');
 }
 
 function tick() {
@@ -1176,26 +1629,6 @@ function tick() {
   while (renderTimes.length && renderTimes[0] < nowMs - 1500) renderTimes.shift();
 
   if (running && sourceVideo && sourceVideo.readyState >= 2 && !sourceVideo.paused) {
-    if (!runStartedAt) runStartedAt = nowMs;
-    window.__MIRROR.runSeconds = (nowMs - runStartedAt) / 1000;
-    if (drawFlippedFrame()) {
-      const model = nextModel();
-      const stepT0 = performance.now();
-      const ts = Math.max(performance.now(), lastTs + 1);
-      lastTs = ts;
-      if (model === 'pose') runPoseStep(ts);
-      else if (model === 'face') runFaceStep(ts);
-      else runHandStep(ts);
-      const stepMs = performance.now() - stepT0;
-      stepCostEMA = stepCostEMA * 0.95 + stepMs * 0.05;
-      if (++stepsSinceEval >= 90) {
-        stepsSinceEval = 0;
-        if (stepCostEMA > 26 && schedLevel < 2) schedLevel++;
-        else if (stepCostEMA < 13 && schedLevel > 0) schedLevel--;
-      }
-      inferTimes.push(performance.now());
-      while (inferTimes.length && inferTimes[0] < performance.now() - 1500) inferTimes.shift();
-    }
     if (rig) updateStaleness(rig, nowMs);
     if (nowMs - lastBadgeUpdate > 400) { lastBadgeUpdate = nowMs; updateBadges(); }
     if (IS_TEST && nowMs - lastSamplePush > 400) {
@@ -1221,6 +1654,7 @@ function tick() {
 
   if (rig) { applyTargets(rig, dt); rig.update(dt); }
   renderer.render(scene, camera);
+  drawSkeleton();
 }
 
 /* ============================================================
@@ -1294,12 +1728,22 @@ $('btnStart').addEventListener('click', async () => {
 const fileInput = $('fileChar');
 async function pickCharacter(file) {
   try { await loadCharacterFile(file); }
-  catch (e) { console.error(e); setStatus('⚠️ ما قدرنا نقرا هالملف — تأكد إنه VRM أو GLB أو FBX أو ZIP صالح'); }
+  catch (e) {
+    console.error(e);
+    if (e && e.code) setStatus(e.message); // specific cause (ZIP library / corrupt zip) beats the generic text
+    else setStatus('⚠️ ما قدرنا نقرا هالملف — تأكد إنه VRM أو GLB أو FBX أو ZIP صالح');
+  }
 }
 fileInput.addEventListener('change', () => { if (fileInput.files[0]) pickCharacter(fileInput.files[0]); fileInput.value = ''; });
 $('btnLoadChar').addEventListener('click', () => fileInput.click());
 $('btnLoadChar2').addEventListener('click', () => fileInput.click());
 $('btnTogglePip').addEventListener('click', () => { pipWrap.hidden = !pipWrap.hidden; });
+$('btnSkel').addEventListener('click', () => {
+  skelOn = !skelOn;
+  window.__MIRROR.skelOn = skelOn;
+  $('btnSkel').textContent = skelOn ? '🦴 الهيكل: يعمل' : '🦴 الهيكل: مطفي';
+});
+pipWrap.addEventListener('click', () => { pipWrap.classList.toggle('big'); });
 $('btnResetPose').addEventListener('click', () => {
   if (!currentRig) return;
   for (const [name, node] of currentRig.bones) node.quaternion.identity();
@@ -1326,6 +1770,7 @@ if (IS_TEST) {
   try { await loadCharacter(DEFAULT_CHARACTER, 'alicia'); }
   catch (e) { console.error('default character failed', e); window.__MIRROR.errors.push('char: ' + String(e)); }
   tick();
+  stepLoop();
   if (IS_TEST) {
     window.__MIRROR.state = 'test-init';
     try {
