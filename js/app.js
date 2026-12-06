@@ -6,6 +6,7 @@
    ============================================================ */
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
 import * as Kalidokit from 'kalidokit';
 import {
@@ -123,6 +124,41 @@ function normalizeBoneName(n) {
   return n.toLowerCase().replace(/^(mixamorig|mixamorig1)[:_\s]?/, '').replace(/[:_\s.]/g, '');
 }
 
+/* Bone-name adapter for non-VRM rigs (GLB / FBX): exact normalized match
+   first, then well-known aliases — above all the Mixamo scheme
+   (mixamorig:LeftArm = upper arm, LeftForeArm = lower arm, Spine1/2 =
+   chest/upperChest, fingers as LeftHandIndex1..3, Pinky = Little). */
+const CANON_BY_NORM = new Map(VRM_BONES.map((n) => [normalizeBoneName(n), n]));
+const BONE_ALIASES = {
+  leftarm: 'leftUpperArm', rightarm: 'rightUpperArm',
+  leftforearm: 'leftLowerArm', rightforearm: 'rightLowerArm',
+  leftupleg: 'leftUpperLeg', rightupleg: 'rightUpperLeg',
+  leftleg: 'leftLowerLeg', rightleg: 'rightLowerLeg',
+  lefttoebase: 'leftToes', righttoebase: 'rightToes',
+  spine1: 'chest', spine2: 'upperChest',
+};
+const FINGER_SEGMENTS = ['Proximal', 'Intermediate', 'Distal'];
+function canonicalBoneFor(rawName) {
+  if (!rawName) return null;
+  const norm = normalizeBoneName(rawName);
+  if (CANON_BY_NORM.has(norm)) return CANON_BY_NORM.get(norm);
+  if (BONE_ALIASES[norm]) return BONE_ALIASES[norm];
+  let m = norm.match(/^(left|right)(?:hand)?(thumb|index|middle|ring|little|pinky)([1-3])$/);
+  if (m) {
+    const finger = m[2] === 'pinky' ? 'Little' : m[2][0].toUpperCase() + m[2].slice(1);
+    const canon = m[1] + finger + FINGER_SEGMENTS[+m[3] - 1];
+    if (VRM_BONES.includes(canon)) return canon;
+  }
+  m = norm.match(/^(left|right)hand(thumb|index|middle|ring|little)(proximal|intermediate|distal|metacarpal)$/);
+  if (m) {
+    const finger = m[2][0].toUpperCase() + m[2].slice(1);
+    const seg = m[3][0].toUpperCase() + m[3].slice(1);
+    const canon = m[1] + finger + seg;
+    if (VRM_BONES.includes(canon)) return canon;
+  }
+  return null;
+}
+
 class Rig {
   constructor(root) {
     this.root = root;
@@ -156,15 +192,60 @@ class Rig {
 const gltfLoader = new GLTFLoader();
 gltfLoader.register((parser) => new VRMLoaderPlugin(parser));
 
+/* Discover bones (alias-aware) + morph targets on a plain mesh rig
+   (GLB or FBX scene graph) and register them on the Rig. */
+function buildMeshRig(rig, root) {
+  root.traverse((o) => {
+    if (o.isBone || o.type === 'Object3D') {
+      const canon = canonicalBoneFor(o.name);
+      if (canon && !rig.bones.has(canon)) {
+        rig.bones.set(canon, o);
+        rig.restPos.set(canon, o.position.clone());
+      }
+    }
+    if (o.isMesh) {
+      // FBXLoader fills geometry.morphAttributes but the mesh dictionary is
+      // only built lazily — build it the same way GLTFLoader results expose it.
+      if (!o.morphTargetDictionary && o.geometry?.morphAttributes?.position?.length && o.updateMorphTargets) {
+        o.updateMorphTargets();
+      }
+      if (o.morphTargetDictionary) {
+        for (const [mName, idx] of Object.entries(o.morphTargetDictionary)) {
+          if (!rig.morphs.has(mName)) rig.morphs.set(mName, []);
+          rig.morphs.get(mName).push({ mesh: o, index: idx });
+        }
+      }
+    }
+  });
+}
+
 let currentRig = null;
+/* Blob URLs kept alive for the current character (zip-extracted textures). */
+let liveObjectUrls = [];
+function revokeLiveUrls() { for (const u of liveObjectUrls) URL.revokeObjectURL(u); liveObjectUrls = []; }
 
-async function loadCharacter(urlOrFile, label) {
-  setStatus('جارٍ تحميل الشخصية…');
-  const url = typeof urlOrFile === 'string' ? urlOrFile : URL.createObjectURL(urlOrFile);
-  const gltf = await gltfLoader.loadAsync(url);
-  if (typeof urlOrFile !== 'string') URL.revokeObjectURL(url);
-
+function finishLoad(rig, statusText) {
   if (currentRig) { scene.remove(currentRig.root); }
+  // frame the character: feet on the ground, ~full body in view
+  rig.root.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.frustumCulled = false; } });
+  const box = new THREE.Box3().setFromObject(rig.root);
+  rig.root.position.y -= box.min.y;
+  scene.add(rig.root);
+  currentRig = rig;
+  setStatus(statusText);
+  window.__MIRROR.lastLoadStatus = statusText;
+  return rig;
+}
+
+/* Honest status for mesh rigs: say plainly when there is nothing to drive. */
+function meshStatusText(kindLabel, rig) {
+  let t = `تم تحميل ${kindLabel} — عظام مكتشفة: ${rig.bones.size}، تعابير: ${rig.morphs.size}`;
+  if (rig.bones.size === 0) t += ' — هالنموذج ما بيه عظام: ينعرض بس ما يتحرك';
+  else if (rig.morphs.size === 0) t += ' — ما بيه تعابير وجه: الجسم والراس يتحركون وياك، الوجه يبقى ثابت';
+  return t;
+}
+
+function installGltf(gltf, label) {
   const rig = new Rig(gltf.scene);
   const vrm = gltf.userData.vrm;
 
@@ -182,33 +263,142 @@ async function loadCharacter(urlOrFile, label) {
       vrm.lookAt.target = rig.lookTarget;
     }
     window.__MIRROR.character = 'vrm:' + (vrm.meta?.name || vrm.meta?.title || label || 'vrm');
-  } else {
-    // plain GLB: find bones + ARKit-style morphs by name (factory characters)
-    const byNorm = new Map();
-    gltf.scene.traverse((o) => { if (o.isBone || o.type === 'Object3D') byNorm.set(normalizeBoneName(o.name), o); });
-    for (const name of VRM_BONES) {
-      const node = byNorm.get(normalizeBoneName(name));
-      if (node) { rig.bones.set(name, node); rig.restPos.set(name, node.position.clone()); }
-    }
-    gltf.scene.traverse((o) => {
-      if (o.isMesh && o.morphTargetDictionary) {
-        for (const [mName, idx] of Object.entries(o.morphTargetDictionary)) {
-          if (!rig.morphs.has(mName)) rig.morphs.set(mName, []);
-          rig.morphs.get(mName).push({ mesh: o, index: idx });
-        }
-      }
-    });
-    window.__MIRROR.character = `glb: bones=${rig.bones.size} morphs=${rig.morphs.size}`;
+    return finishLoad(rig, 'الشخصية جاهزة ✔');
   }
 
-  // frame the character: feet on the ground, ~full body in view
-  rig.root.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.frustumCulled = false; } });
-  const box = new THREE.Box3().setFromObject(rig.root);
-  rig.root.position.y -= box.min.y;
-  scene.add(rig.root);
-  currentRig = rig;
-  setStatus(vrm ? 'الشخصية جاهزة ✔' : `تم تحميل GLB — عظام مكتشفة: ${rig.bones.size}، تعابير: ${rig.morphs.size}`);
-  return rig;
+  // plain GLB: bones + ARKit-style morphs by name (factory characters)
+  buildMeshRig(rig, gltf.scene);
+  window.__MIRROR.character = `glb: bones=${rig.bones.size} morphs=${rig.morphs.size}`;
+  return finishLoad(rig, meshStatusText('GLB', rig));
+}
+
+async function loadCharacter(urlOrFile, label) {
+  setStatus('جارٍ تحميل الشخصية…');
+  const url = typeof urlOrFile === 'string' ? urlOrFile : URL.createObjectURL(urlOrFile);
+  const gltf = await gltfLoader.loadAsync(url);
+  if (typeof urlOrFile !== 'string') URL.revokeObjectURL(url);
+  return installGltf(gltf, label);
+}
+
+/* ---------------- ZIP + FBX loading ---------------- */
+/* A texture request that cannot be resolved falls back to a plain white
+   1×1 texture so the model still loads (untextured) instead of failing. */
+const WHITE_PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+
+function makeTextureResolver(filesByPath, filesByName) {
+  return (url) => {
+    const u0 = String(url);
+    if (u0.startsWith('blob:') || u0.startsWith('data:')) return url;
+    let u = u0;
+    try { u = decodeURIComponent(u); } catch (e) { /* keep raw */ }
+    u = u.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
+    const hit = filesByPath.get(u.toLowerCase()) || filesByName.get(u.split('/').pop().toLowerCase());
+    if (hit) return hit;
+    if (/\.(png|jpe?g|bmp|gif|webp)$/i.test(u)) return WHITE_PIXEL;
+    return url;
+  };
+}
+
+function makeManager(resolver) {
+  if (!resolver) return undefined;
+  const m = new THREE.LoadingManager();
+  m.setURLModifier(resolver);
+  return m;
+}
+
+/* Unpack a .zip in the browser: find the model (.vrm/.glb/.fbx) and turn
+   every other entry (textures…) into a blob URL the loaders can resolve
+   by relative path or bare file name. Returns null when no model inside. */
+async function extractFromZip(file) {
+  if (!window.JSZip) throw new Error('JSZip غير محمّلة');
+  const zip = await window.JSZip.loadAsync(file);
+  const entries = [];
+  zip.forEach((relPath, entry) => {
+    const p = relPath.replace(/\\/g, '/');
+    if (!entry.dir && !p.startsWith('__MACOSX/')) entries.push({ path: p, entry });
+  });
+  const extOf = (p) => p.split('.').pop().toLowerCase();
+  const prio = { vrm: 0, glb: 1, fbx: 2 };
+  const models = entries
+    .filter((e) => extOf(e.path) in prio)
+    .sort((a, b) => (prio[extOf(a.path)] - prio[extOf(b.path)]) || (a.path.length - b.path.length));
+  if (!models.length) return null;
+  const modelEntry = models[0];
+  const modelDir = modelEntry.path.includes('/')
+    ? modelEntry.path.slice(0, modelEntry.path.lastIndexOf('/') + 1) : '';
+
+  const filesByPath = new Map(), filesByName = new Map();
+  let modelUrl = null;
+  for (const e of entries) {
+    const blob = await e.entry.async('blob');
+    const url = URL.createObjectURL(blob);
+    liveObjectUrls.push(url);
+    const rel = e.path.startsWith(modelDir) ? e.path.slice(modelDir.length) : e.path;
+    filesByPath.set(rel.toLowerCase(), url);
+    const base = e.path.split('/').pop().toLowerCase();
+    if (!filesByName.has(base)) filesByName.set(base, url);
+    if (e === modelEntry) modelUrl = url;
+  }
+  return {
+    modelUrl,
+    fileName: modelEntry.path.split('/').pop(),
+    resolver: makeTextureResolver(filesByPath, filesByName),
+  };
+}
+
+async function loadModelUrl(url, fileName, manager) {
+  const ext = fileName.split('.').pop().toLowerCase();
+  if (ext === 'fbx') {
+    const root = await new FBXLoader(manager).loadAsync(url);
+    const rig = new Rig(root);
+    rig.kind = 'fbx';
+    buildMeshRig(rig, root);
+    // auto-fit: many FBX exports (Mixamo…) are in centimetres — scale the
+    // root so the character stands ~1.7 units tall like the VRM cast.
+    const box0 = new THREE.Box3().setFromObject(root);
+    const h = box0.max.y - box0.min.y;
+    if (h > 0.01) {
+      const s = 1.7 / h;
+      if (s < 0.5 || s > 2) root.scale.setScalar(s);
+    }
+    window.__MIRROR.character = `fbx: bones=${rig.bones.size} morphs=${rig.morphs.size} scale=${root.scale.x.toFixed(4)} height=${h.toFixed(2)}`;
+    return finishLoad(rig, meshStatusText('FBX', rig));
+  }
+  let loader = gltfLoader;
+  if (manager) {
+    loader = new GLTFLoader(manager);
+    loader.register((parser) => new VRMLoaderPlugin(parser));
+  }
+  const gltf = await loader.loadAsync(url);
+  return installGltf(gltf, fileName);
+}
+
+/* The one entry point for user-picked character files:
+   .vrm / .glb (original path), .fbx, and .zip wrapping any of them. */
+async function loadCharacterFile(file) {
+  setStatus('جارٍ تحميل الشخصية…');
+  revokeLiveUrls();
+  const name = file.name || 'model';
+  const ext = name.split('.').pop().toLowerCase();
+  if (ext === 'zip') {
+    setStatus('جارٍ فتح الحزمة…');
+    const extracted = await extractFromZip(file);
+    if (!extracted) {
+      const msg = '⚠️ الحزمة ما بيها نموذج مدعوم — لازم تحتوي ملف VRM أو GLB أو FBX';
+      setStatus(msg);
+      window.__MIRROR.lastLoadStatus = msg;
+      return null;
+    }
+    return loadModelUrl(extracted.modelUrl, extracted.fileName, makeManager(extracted.resolver));
+  }
+  if (ext === 'fbx') {
+    // A lone .fbx pick cannot reach sibling texture files on disk, so any
+    // raster texture it asks for falls back to plain white (loads untextured).
+    const url = URL.createObjectURL(file);
+    liveObjectUrls.push(url);
+    return loadModelUrl(url, name, makeManager(makeTextureResolver(new Map(), new Map())));
+  }
+  return loadCharacter(file, name);
 }
 
 /* ============================================================
@@ -594,8 +784,8 @@ $('btnStart').addEventListener('click', async () => {
 
 const fileInput = $('fileChar');
 async function pickCharacter(file) {
-  try { await loadCharacter(file, file.name); }
-  catch (e) { console.error(e); setStatus('⚠️ ما قدرنا نقرا هالملف — تأكد إنه VRM أو GLB صالح'); }
+  try { await loadCharacterFile(file); }
+  catch (e) { console.error(e); setStatus('⚠️ ما قدرنا نقرا هالملف — تأكد إنه VRM أو GLB أو FBX أو ZIP صالح'); }
 }
 fileInput.addEventListener('change', () => { if (fileInput.files[0]) pickCharacter(fileInput.files[0]); fileInput.value = ''; });
 $('btnLoadChar').addEventListener('click', () => fileInput.click());
@@ -608,6 +798,12 @@ $('btnResetPose').addEventListener('click', () => {
   for (const name of [...currentRig.exprCurrent.keys()]) currentRig.setExpressionRaw(name, 0);
   currentRig.exprCurrent.clear();
 });
+
+/* test hooks for the loader harness (same spirit as __MIRROR above) */
+if (IS_TEST) {
+  window.__MIRROR.loadCharacterFile = loadCharacterFile;
+  window.__MIRROR.extractFromZip = extractFromZip;
+}
 
 /* boot: default character + render loop; test mode auto-starts */
 (async () => {
