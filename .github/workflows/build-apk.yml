@@ -39,7 +39,7 @@ jobs:
           fetch_npm() {
             local spec="$1" dest="$2"
             local tarball
-            tarball=$(curl -fsSL "https://registry.npmjs.org/$spec" | python3 -c "import sys,json; print(json.load(sys.stdin)['dist']['tarball'])")
+            tarball=$(curl -fsSL "https://registry.npmjs.org/${spec%@*}/${spec##*@}" | python3 -c "import sys,json; print(json.load(sys.stdin)['dist']['tarball'])")
             echo "Downloading $spec from $tarball"
             rm -rf /tmp/npm-pkg
             mkdir -p /tmp/npm-pkg
