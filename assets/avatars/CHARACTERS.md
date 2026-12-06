@@ -1,5 +1,16 @@
 # Bundled characters — license record
 
+## User-loaded characters (via «تحميل شخصية»)
+
+Nothing is bundled beyond Alicia below — users load their own files:
+`.vrm` (full support), `.glb` and `.fbx` (best-effort: the skeleton must
+exist and its bones are matched by name — Mixamo naming included; ARKit
+morph targets drive the face when present, otherwise body/head only),
+and `.zip` archives wrapping any of those (auto-extracted in-browser,
+textures resolved from inside the archive). Unrigged models display
+but do not move. Files are processed locally on the device and never
+uploaded anywhere.
+
 ## alicia.vrm — "Alicia Solid" (default character)
 
 - **Author / rights holder:** © DWANGO Co., Ltd.
