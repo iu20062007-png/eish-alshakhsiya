@@ -1,0 +1,84 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Bubblewrap CLI
+        run: npm install -g @bubblewrap/cli
+
+      - name: Generate signing key password
+        run: |
+          openssl rand -hex 16 > keystore-password.txt
+          echo "KEYSTORE_PASSWORD=$(cat keystore-password.txt)" >> "$GITHUB_ENV"
+
+      - name: Initialize TWA project
+        run: |
+          bubblewrap init \
+            --manifest https://iu20062007-png.github.io/eish-alshakhsiya/manifest.webmanifest \
+            --directory twa \
+            --packageId io.github.iu20062007_png.twa \
+            --skipPwaValidation \
+            --keystorePath android.keystore \
+            --keystorePassword "$KEYSTORE_PASSWORD" \
+            --keyAlias android \
+            --keyPassword "$KEYSTORE_PASSWORD"
+
+      - name: Build signed APK
+        working-directory: twa
+        run: bubblewrap build
+
+      - name: List build outputs
+        run: |
+          ls -la twa
+          ls -la twa/app/build/outputs/apk/release/ || true
+
+      - name: Rename APK
+        run: cp twa/app-release-signed.apk eish-alshakhsiya-v1.0.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eish-alshakhsiya-apk
+          path: eish-alshakhsiya-v1.0.apk
+
+      - name: Upload signing keystore artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: eish-alshakhsiya-signing-keystore
+          path: |
+            twa/android.keystore
+            keystore-password.txt
+
+      - name: Create GitHub Release v1.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create v1.0 eish-alshakhsiya-v1.0.apk \
+            --title "عيش الشخصية — النسخة الأولى" \
+            --notes "تطبيق «عيش الشخصية» لنظام أندرويد — النسخة الأولى (المرحلة 1: مرآة حية).
+
+          حمّل ملف APK وثبّته على هاتفك. عند التثبيت سيطلب أندرويد السماح بالتثبيت من المتصفح (تثبيت من مصدر غير معروف) — اسمح بذلك لمرة واحدة لإكمال التثبيت."
