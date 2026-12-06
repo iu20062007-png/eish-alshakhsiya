@@ -34,11 +34,13 @@ jobs:
 
       - name: Initialize TWA project
         run: |
-          printf 'n\n%s\n%s\n\n\n\n\n\n\n\n' "$JAVA_HOME" "$ANDROID_SDK_ROOT" | bubblewrap init \
+          printf 'n\n\n\n\n\n\n\n\n\n\n' | bubblewrap init \
             --manifest https://iu20062007-png.github.io/eish-alshakhsiya/manifest.webmanifest \
             --directory twa \
             --packageId io.github.iu20062007_png.twa \
             --skipPwaValidation \
+            --jdkPath "$JAVA_HOME" \
+            --androidSdkPath "$ANDROID_SDK_ROOT" \
             --keystorePath android.keystore \
             --keystorePassword "$KEYSTORE_PASSWORD" \
             --keyAlias android \
