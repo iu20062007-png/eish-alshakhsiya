@@ -19,9 +19,6 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Set up Node.js 20
         uses: actions/setup-node@v4
         with:
@@ -54,6 +51,7 @@ jobs:
       - name: List build outputs
         run: |
           ls -la twa
+          find twa -name '*.apk' -o -name '*.keystore' | head -20
           ls -la twa/app/build/outputs/apk/release/ || true
 
       - name: Rename APK
@@ -72,6 +70,7 @@ jobs:
           path: |
             twa/android.keystore
             keystore-password.txt
+          if-no-files-found: warn
 
       - name: Create GitHub Release v1.0
         env:
