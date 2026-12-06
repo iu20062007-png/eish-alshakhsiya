@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#170b2e">
+<title>عيش الشخصية</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="icon" type="image/png" sizes="512x512" href="icons/icon-512.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/style.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/",
+    "@pixiv/three-vrm": "https://cdn.jsdelivr.net/npm/@pixiv/three-vrm@3.4.0/lib/three-vrm.module.js",
+    "kalidokit": "https://cdn.jsdelivr.net/npm/kalidokit@1.1.5/dist/kalidokit.es.js",
+    "@mediapipe/tasks-vision": "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs"
+  }
+}
+</script>
+</head>
+<body>
+  <!-- 3D stage -->
+  <div id="stage"></div>
+
+  <!-- top status bar -->
+  <header id="topbar">
+    <div id="appTitle">🎭 عيش الشخصية</div>
+    <div id="statusLine">جارٍ التحضير…</div>
+    <div id="trackBadges">
+      <span class="badge" id="badgeBody">الجسم: —</span>
+      <span class="badge" id="badgeFace">الوجه: —</span>
+      <span class="badge" id="badgeHands">اليدان: —</span>
+      <span class="badge" id="badgeFps">٠ إطار</span>
+    </div>
+  </header>
+
+  <!-- camera self-view (picture in picture) -->
+  <div id="pipWrap" hidden>
+    <video id="pip" autoplay playsinline muted></video>
+    <div id="pipLabel">أنت</div>
+  </div>
+
+  <!-- bottom controls -->
+  <footer id="controls">
+    <button id="btnLoadChar" class="ctlBtn">📂 تحميل شخصية</button>
+    <button id="btnTogglePip" class="ctlBtn">🎥 الكاميرا</button>
+    <button id="btnResetPose" class="ctlBtn">↺ إعادة الضبط</button>
+    <input type="file" id="fileChar" accept=".vrm,.glb" hidden>
+  </footer>
+
+  <!-- start overlay -->
+  <div id="startOverlay">
+    <div class="card">
+      <div class="bigEmoji">🎭</div>
+      <h1>عيش الشخصية</h1>
+      <p>افتح الكاميرا، والشخصية اللي گدامك تتحرك مثلك بنفس اللحظة:<br>
+      جسمك، راسك، عيونك، ابتسامتك… كلها تنعكس عليها مباشرة.</p>
+      <p class="privacy">🔒 كل المعالجة تصير بجهازك نفسه — الكاميرا ما تنرسل لأي مكان.</p>
+      <button id="btnStart">ابدأ</button>
+      <div id="loadProgress"></div>
+      <button id="btnLoadChar2" class="linkBtn">أو حمّل ملف شخصية (VRM / GLB) من جهازك</button>
+    </div>
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+<script>
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('sw.js').catch(function () {});
+    });
+  }
+</script>
+</body>
+</html>

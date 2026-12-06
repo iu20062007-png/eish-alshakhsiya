@@ -1,0 +1,56 @@
+/* عيش الشخصية — service worker
+   Caches ONLY the same-origin app shell so Chrome can offer installation
+   and the shell loads fast/offline. Cross-origin requests (three.js,
+   MediaPipe, Kalidokit CDNs and Google model files) are never intercepted
+   or cached — they pass straight to the network exactly as before. */
+
+const CACHE_NAME = 'eish-alshakhsiya-v1';
+
+const APP_SHELL = [
+  './',
+  './index.html',
+  './css/style.css',
+  './js/app.js',
+  './manifest.webmanifest',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
+  './assets/avatars/alicia.vrm',
+  './assets/avatars/CHARACTERS.md'
+];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    // Settle each file independently: one missing file must not break install.
+    await Promise.allSettled(APP_SHELL.map((url) => cache.add(url)));
+    await self.skipWaiting();
+  })());
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)));
+    await self.clients.claim();
+  })());
+});
+
+self.addEventListener('fetch', (event) => {
+  const request = event.request;
+  if (request.method !== 'GET') return;
+  const url = new URL(request.url);
+  // Same-origin only. Everything else (CDN libraries, model downloads)
+  // falls through to the browser's default network handling untouched.
+  if (url.origin !== self.location.origin) return;
+
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE_NAME);
+    const cached = await cache.match(request, { ignoreSearch: true });
+    if (cached) return cached;
+    const response = await fetch(request);
+    if (response && response.ok) {
+      cache.put(request, response.clone());
+    }
+    return response;
+  })());
+});
