@@ -52,6 +52,9 @@ window.__MIRROR = {
   modelRuns: { pose: 0, face: 0, hands: 0 }, modelMs: { pose: 0, face: 0, hands: 0 },
   renderFrames: 0, runSeconds: 0, capture: null,
   delegateInfo: null, poseModel: null, flipRejections: 0, skelOn: true,
+  skelLog: [],      // fix-round-3 instrumentation: overlay alpha + point jitter per draw
+  rawPose: [],      // fix-round-3 instrumentation: raw Kalidokit solves (fidelity metrics)
+  fingerCoverage: null, calibration: null,
 };
 window.addEventListener('error', (e) => window.__MIRROR.errors.push(String(e.message || e.error || e)));
 window.addEventListener('unhandledrejection', (e) => window.__MIRROR.errors.push('rejection: ' + String(e.reason)));
@@ -204,7 +207,14 @@ class ChannelFilter { // one scalar channel: median-3 -> One Euro
   }
 }
 const FILTER_PARAMS = {
-  bone:   { minCutoff: 0.8, beta: 0.5 },   // body + head bones (radians)
+  /* Round 3 lag retune: bone minCutoff 0.8 -> 1.3, beta 0.5 -> 0.7. The
+     0.8Hz One Euro was the single largest lag term in the chain (its
+     time constant is ~0.2s before the apply-stage ease is even counted)
+     and a constant-lagging character reads as "not like me". Frozen-
+     frame stillness does NOT rest on this filter — it rests on the
+     position-stillness gates + the 0.12 rad target hold, both kept. */
+  bone:   { minCutoff: 1.3, beta: 0.7 },   // body + head bones (radians)
+  root:   { minCutoff: 1.8, beta: 0.5 },   // hips root-motion channels (stage units)
   finger: { minCutoff: 2.2, beta: 0.8 },   // fingers: responsiveness over smoothing (round 2 — at phone cadence the old values were mostly lag)
   face:   { minCutoff: 0.8, beta: 0.2 },   // expression channels 0..1
   mouth:  { minCutoff: 1.2, beta: 0.3 },   // jaw / mouth shapes
@@ -291,6 +301,29 @@ let currentRig = null;
 let liveObjectUrls = [];
 function revokeLiveUrls() { for (const u of liveObjectUrls) URL.revokeObjectURL(u); liveObjectUrls = []; }
 
+/* Finger-bone coverage of a loaded rig: how many of the 5 fingers per
+   side have all three segments (Proximal/Intermediate/Distal). A model
+   that ships without finger bones can NEVER move its fingers, however
+   good the tracking is — round 3 exists partly because Baqer tested
+   with a downloaded VRM and concluded the app's fingers were broken.
+   The load status now says so plainly when the MODEL is the limit. */
+function fingerCoverage(rig) {
+  const cov = { left: null, right: null, partial: false };
+  for (const side of ['left', 'right']) {
+    let complete = 0, bones = 0;
+    for (const f of FINGERS) {
+      let segs = 0;
+      for (const s of FINGER_SEGMENTS) if (rig.bones.has(side + f + s)) segs++;
+      if (rig.bones.has(side + f + 'Metacarpal')) bones++;
+      bones += segs;
+      if (segs === 3) complete++;
+    }
+    cov[side] = { completeFingers: complete, bones };
+  }
+  cov.partial = cov.left.completeFingers < 5 || cov.right.completeFingers < 5;
+  return cov;
+}
+
 function finishLoad(rig, statusText) {
   if (currentRig) { scene.remove(currentRig.root); }
   // frame the character: feet on the ground, ~full body in view
@@ -299,6 +332,15 @@ function finishLoad(rig, statusText) {
   rig.root.position.y -= box.min.y;
   scene.add(rig.root);
   currentRig = rig;
+  // calibration offsets belong to the previous character's proportions
+  calib.offsets.clear(); calib.done = false; calib.active = false;
+  window.__MIRROR.calibration = { active: false, done: false, bones: 0 };
+  rootHome = null; rootHomeAcc = null; rootSolvesSeen = 0;
+  const cov = fingerCoverage(rig);
+  window.__MIRROR.fingerCoverage = cov;
+  if (cov.partial && rig.bones.size > 0) {
+    statusText += ` — ⚠️ هالشخصية عظام أصابعها مو كاملة (يمين ${cov.right.completeFingers}/٥، يسار ${cov.left.completeFingers}/٥): الأصابع الناقصة ما تتحرك بيها — هاي من النموذج نفسه، مو من التتبع`;
+  }
   restTargets(rig); // start from the fixed rest pose; tracking takes over from there
   setStatus(statusText);
   window.__MIRROR.lastLoadStatus = statusText;
@@ -324,6 +366,18 @@ function installGltf(gltf, label) {
       const node = vrm.humanoid.getNormalizedBoneNode(name);
       if (node) { rig.bones.set(name, node); rig.restPos.set(name, node.position.clone()); }
     }
+    /* Some downloaded VRMs carry finger bones in the raw skeleton that
+       are NOT listed in the humanoid mapping — getNormalizedBoneNode
+       returns null for them and those fingers could never be driven.
+       Register any still-unmapped canonical bone straight from the
+       scene graph (the same alias-aware scan the GLB path uses), so
+       coverage is complete whenever the model actually has the bones. */
+    gltf.scene.traverse((o) => {
+      if (o.isBone) {
+        const canon = canonicalBoneFor(o.name);
+        if (canon && !rig.bones.has(canon)) { rig.bones.set(canon, o); rig.restPos.set(canon, o.position.clone()); }
+      }
+    });
     if (vrm.lookAt) {
       rig.lookTarget = new THREE.Object3D();
       rig.lookTarget.position.set(0, 1.45, 2.5);
@@ -638,7 +692,7 @@ function applyTargets(rig, dt) {
   }
   if (rig.hipsTargetPos) {
     const hips = rig.getBone('hips');
-    if (hips) hips.position.lerp(rig.hipsTargetPos, easeK(dt, 0.12));
+    if (hips) hips.position.lerp(rig.hipsTargetPos, easeK(dt, 0.1));
   }
   for (const [name, tgt] of rig.exprTargets) {
     const cur = rig.exprCurrent.get(name) || 0;
@@ -671,28 +725,26 @@ for (const [limb, bones] of Object.entries(LIMB_BONES)) for (const b of bones) L
 function applyPose(rig, rp, gates, reject = null) {
   if (!rp) return;
   writeSource = 'pose'; writePart = 'pose';
+  /* Calibration capture reads the RAW solve (before offsets). */
+  if (calib.active) {
+    calibAccum('hips', rp.Hips?.rotation); calibAccum('spine', rp.Spine); calibAccum('chest', rp.Chest);
+    for (const [kName, bone] of POSE_BONE_MAP) calibAccum(bone, rp[kName]);
+    calib.poseSolves++;
+  }
   if (gates.torso) {
-    setTargetRotation(rig, 'hips', rp.Hips?.rotation, 0.7, 0.09);
-    setTargetRotation(rig, 'spine', rp.Spine, 0.45, 0.09);
-    setTargetRotation(rig, 'chest', rp.Chest, 0.25, 0.09); // Kalidokit demo dampener (research §3.3)
-    // hips translation (rest-relative, damped + clamped, filtered)
-    const rest = rig.restPos.get('hips');
-    if (rest && rp.Hips?.position) {
-      const p = rp.Hips.position, t = performance.now() / 1000;
-      const fx = rig.filters.get('hipsPos:x', 'bone'), fy = rig.filters.get('hipsPos:y', 'bone'), fz = rig.filters.get('hipsPos:z', 'bone');
-      _v.set(
-        rest.x + THREE.MathUtils.clamp(fx.push(-p.x, t) * 0.6, -0.35, 0.35),
-        rest.y + THREE.MathUtils.clamp(fy.push(p.y, t) * 0.6, -0.3, 0.3),
-        rest.z + THREE.MathUtils.clamp(fz.push(-p.z, t) * 0.6, -0.35, 0.35)
-      );
-      if (rig.hipsTargetPos) rig.hipsTargetPos.copy(_v); else rig.hipsTargetPos = _v.clone();
-    }
+    setTargetRotation(rig, 'hips', calRot('hips', rp.Hips?.rotation), 0.7, 0.08);
+    setTargetRotation(rig, 'spine', calRot('spine', rp.Spine), 0.45, 0.08);
+    setTargetRotation(rig, 'chest', calRot('chest', rp.Chest), 0.25, 0.08); // Kalidokit demo dampener (research §3.3)
+    /* Hips TRANSLATION no longer comes from Kalidokit Hips.position
+       (its y is hard-coded 0 — round 3): root motion is computed from
+       the image landmarks in updateRootMotion(), called from the pose
+       step with the same frame's landmarks. */
   }
   for (const [kName, bone] of POSE_BONE_MAP) {
     const limb = LIMB_OF_BONE[bone];
     if (limb && !gates[limb]) continue;
     if (reject && reject.has(bone)) continue; // 180° flip solve — dropped, previous target kept
-    setTargetRotation(rig, bone, rp[kName], 1, 0.07);
+    setTargetRotation(rig, bone, calRot(bone, rp[kName]), 1, 0.055);
   }
 }
 
@@ -703,13 +755,19 @@ const FINGER_GAIN = { Proximal: 1.3, Intermediate: 1.3, Distal: 1.15, Metacarpal
 function applyHands(rig, riggedHand, sidePrefix, rejectFingers = null) {
   if (!riggedHand) return;
   writeSource = 'hands'; writePart = sidePrefix === 'left' ? 'handL' : 'handR';
+  /* Calibration capture reads the RAW solve (before offsets/gains). */
+  if (calib.active) {
+    for (const key of Object.keys(riggedHand)) {
+      calibAccum(key.charAt(0).toLowerCase() + key.slice(1), riggedHand[key]);
+    }
+  }
   for (const key of Object.keys(riggedHand)) {
     // Kalidokit keys look like "RightIndexProximal" — map to VRM "rightIndexProximal"
     const bone = key.charAt(0).toLowerCase() + key.slice(1);
     if (!bone.startsWith(sidePrefix)) continue;
     const seg = /Proximal|Intermediate|Distal|Metacarpal/.exec(bone)?.[0];
     if (rejectFingers && seg && rejectFingers.has(bone.replace(/(Proximal|Intermediate|Distal|Metacarpal)$/, ''))) continue;
-    let rot = riggedHand[key];
+    let rot = calRot(bone, riggedHand[key]);
     const gain = seg ? FINGER_GAIN[seg] : 1;
     if (gain !== 1 && rot) rot = { x: rot.x || 0, y: rot.y || 0, z: (rot.z || 0) * gain };
     setTargetRotation(rig, bone, rot, 1, 0.05);
@@ -1038,6 +1096,136 @@ const POSE_DIR_BONES = {
   rightUpperLeg: [24, 26], rightLowerLeg: [26, 28], rightFoot: [28, 32],
 };
 
+/* ============================================================
+   ROUND 3 — T-POSE OFFSET CALIBRATION (MOCAP-RESEARCH §3.4)
+   Kalidokit solves against an assumed ideal T-pose. A real person's
+   solved T-pose is NOT zero: shoulder width, camera tilt and stance
+   leave a constant per-bone bias, and a constant bias is exactly what
+   "the character moves like someone else" feels like. The community
+   pattern for Kalidokit apps (research §3.4): the user holds a T-pose
+   for ~2s, the solved eulers are averaged per bone, and that average
+   becomes a zero offset subtracted from every later solve (the euler
+   form of AIRI's rest-basis correction, R = target · rest⁻¹, with the
+   subtraction happening BEFORE the filter bank so holds/caps/filters
+   all see corrected values). Offsets clear when the character changes.
+   ============================================================ */
+const calib = {
+  active: false, startedAt: 0, poseSolves: 0, done: false,
+  samples: new Map(), hipsImg: { cx: 0, cy: 0, spine: 0, n: 0 },
+  offsets: new Map(),
+};
+function calibAccum(bone, rot) {
+  if (!rot) return;
+  let arr = calib.samples.get(bone);
+  if (!arr) { arr = []; calib.samples.set(bone, arr); }
+  arr.push([rot.x || 0, rot.y || 0, rot.z || 0]);
+  if (arr.length > 90) arr.splice(0, arr.length - 90);
+}
+function startCalibration() {
+  calib.active = true; calib.done = false;
+  calib.startedAt = performance.now(); calib.poseSolves = 0;
+  calib.samples.clear(); calib.hipsImg = { cx: 0, cy: 0, spine: 0, n: 0 };
+  window.__MIRROR.calibration = { active: true, done: false, bones: 0 };
+  setStatus('🎯 المعايرة: قف بوضعية T — افتح ذراعيك أفقياً واثبت…');
+}
+function finalizeCalibration() {
+  calib.active = false;
+  calib.offsets.clear();
+  /* MEDIAN per axis, not the mean: the window always contains the
+     transient of the user raising their arms INTO the T and the odd
+     bad solve — a mean lets those outliers bend every offset, a median
+     ignores them. */
+  const med = (arr, ax) => { const v = arr.map((s) => s[ax]).sort((a, b) => a - b); return v[Math.floor(v.length / 2)]; };
+  for (const [bone, arr] of calib.samples) {
+    if (arr.length >= 2) calib.offsets.set(bone, [med(arr, 0), med(arr, 1), med(arr, 2)]);
+  }
+  if (calib.hipsImg.n >= 2) {
+    rootHome = { cx: calib.hipsImg.cx / calib.hipsImg.n, cy: calib.hipsImg.cy / calib.hipsImg.n, spine: calib.hipsImg.spine / calib.hipsImg.n };
+    rootHomeAcc = null;
+  }
+  calib.done = calib.offsets.size >= 6;
+  window.__MIRROR.calibration = { active: false, done: calib.done, bones: calib.offsets.size };
+  setStatus(calib.done ? '✔ تمت المعايرة — الشخصية مضبوطة على وقفتك' : '⚠️ المعايرة ما اكتملت — خلّيك بوضعية T وجرّب مرة ثانية');
+}
+/* Subtract the calibrated T-pose bias from a raw solve (wrapped). */
+function calRot(bone, rot) {
+  if (!rot || !calib.offsets.size) return rot;
+  const o = calib.offsets.get(bone);
+  if (!o) return rot;
+  return { x: wrapPi((rot.x || 0) - o[0]), y: wrapPi((rot.y || 0) - o[1]), z: wrapPi((rot.z || 0) - o[2]) };
+}
+
+/* ============================================================
+   ROUND 3 — ROOT MOTION from the IMAGE landmarks.
+   Kalidokit's Hips.position cannot carry locomotion: its y is
+   hard-coded to 0 in the solver, its x is merely where the hips sit
+   in the camera frame, and its z is a spine-length proxy (see
+   calcHips in kalidokit.es.js). That is why the character never
+   walked or crouched: the channel was empty by construction. Real
+   root motion lives in the 2D landmarks — hip-centre position in the
+   frame, with spine length as the scale/distance reference. Signals
+   are expressed in body units (multiples of spine length) relative to
+   a captured home stance, and gated by the image-space stillness of
+   the very joints they read: a frozen frame yields exactly 0
+   displacement, so the hips target is never rewritten and the
+   frozen-frame acceptance holds by construction.
+   ============================================================ */
+let rootHome = null, rootHomeAcc = null, rootSolvesSeen = 0;
+function hipMetrics(img) {
+  if (!img || img.length < 33) return null;
+  const cx = (img[23].x + img[24].x) / 2, cy = (img[23].y + img[24].y) / 2;
+  const sx = (img[11].x + img[12].x) / 2, sy = (img[11].y + img[12].y) / 2;
+  const spine = Math.hypot(sx - cx, sy - cy);
+  if (!(spine > 0.03)) return null;
+  return { cx, cy, spine };
+}
+const ROOT_GAIN = { x: 0.85, y: 0.75, z: 1.4 };
+function updateRootMotion(rig, img, now) {
+  const hm = hipMetrics(img);
+  if (!hm) return;
+  if (calib.active) {
+    calib.hipsImg.cx += hm.cx; calib.hipsImg.cy += hm.cy; calib.hipsImg.spine += hm.spine; calib.hipsImg.n++;
+  }
+  const dispT = trackState.disp2d?.torso ?? 1;
+  if (!rootHome) {
+    /* Home stance = the first near-still solves of tracking (or the
+       calibration capture, which sets rootHome directly). The count is
+       deliberately small (3 near-still solves ≈ 100ms at phone
+       cadence) and there is a hard fallback — after 8 tracked solves
+       with no still moment, home is taken from the current metrics:
+       a slightly-off home only shifts the neutral point, while NO home
+       means no root motion at all (the first fixed-build sandbox runs
+       measured exactly that failure on the motion clips). */
+    rootSolvesSeen++;
+    if (dispT < 0.02) {
+      if (!rootHomeAcc) rootHomeAcc = { cx: 0, cy: 0, spine: 0, n: 0 };
+      rootHomeAcc.cx += hm.cx; rootHomeAcc.cy += hm.cy; rootHomeAcc.spine += hm.spine; rootHomeAcc.n++;
+      if (rootHomeAcc.n >= 3) {
+        rootHome = { cx: rootHomeAcc.cx / rootHomeAcc.n, cy: rootHomeAcc.cy / rootHomeAcc.n, spine: rootHomeAcc.spine / rootHomeAcc.n };
+        rootHomeAcc = null;
+      }
+    } else if (rootSolvesSeen >= 8) {
+      rootHome = { cx: hm.cx, cy: hm.cy, spine: hm.spine };
+    }
+    return;
+  }
+  const spineRatio = hm.spine / rootHome.spine;
+  const moved = dispT >= 0.0035 || Math.abs(spineRatio - 1) >= 0.015;
+  if (!moved) return; // still (or frozen): hips target untouched — no drift
+  const rest = rig.restPos.get('hips');
+  if (!rest) return;
+  const t = now / 1000;
+  const fx = rig.filters.get('rootPos:x', 'root'), fy = rig.filters.get('rootPos:y', 'root'), fz = rig.filters.get('rootPos:z', 'root');
+  const dxB = (hm.cx - rootHome.cx) / hm.spine;   // sideways, in body units
+  const dyB = (hm.cy - rootHome.cy) / hm.spine;   // down-positive in image space
+  _v.set(
+    rest.x + THREE.MathUtils.clamp(fx.push(-dxB * ROOT_GAIN.x, t), -0.8, 0.8),
+    rest.y + THREE.MathUtils.clamp(fy.push(-dyB * ROOT_GAIN.y, t), -0.6, 0.25),
+    rest.z + THREE.MathUtils.clamp(fz.push((spineRatio - 1) * ROOT_GAIN.z, t), -0.7, 1.0)
+  );
+  if (rig.hipsTargetPos) rig.hipsTargetPos.copy(_v); else rig.hipsTargetPos = _v.clone();
+}
+
 /* Pose-keypoint finger fallback (round 2): when the hand landmarker has
    lost a hand but the pose model still sees that arm, keep the fingers
    posed from the pose hand keypoints instead of easing to rest. The
@@ -1087,6 +1275,7 @@ function runPoseStep(now) {
       window.__MIRROR.counts.pose++;
       const lm = res.landmarks[0];
       trackState.lmPose = lm;
+      skelUpdate('pose', lm, now);
       trackState.wristVis = {
         left: typeof lm[15]?.visibility === 'number' ? lm[15].visibility : 0,
         right: typeof lm[16]?.visibility === 'number' ? lm[16].visibility : 0,
@@ -1189,7 +1378,14 @@ function runPoseStep(now) {
           imageSize: { width: flipCanvas.width, height: flipCanvas.height },
           enableLegs: true,
         });
-        if (rp) applyPose(rig, rp, effGates, reject);
+        if (rp) {
+          applyPose(rig, rp, effGates, reject);
+          if (IS_TEST) {
+            const L = window.__MIRROR.rawPose;
+            L.push({ t: Math.round(now), lua: rp.LeftUpperArm, rua: rp.RightUpperArm, hipsPos: rp.Hips?.position || null });
+            if (L.length > 4000) L.splice(0, L.length - 4000);
+          }
+        }
         /* Hands the hand-landmarker has lost but pose still sees: keep
            their fingers posed from pose keypoints. The supervision
            timestamp refreshes on EVERY such pose step (not only when
@@ -1203,6 +1399,9 @@ function runPoseStep(now) {
             applyPoseFingerFallback(rig, side, world);
           }
         }
+        /* Root motion (round 3): hips translation from THIS frame's
+           image landmarks — stepping, crouching, bending. */
+        if (gates.torso) updateRootMotion(rig, img, now);
       }
     } else { trackState.poseFound = false; trackState.prevWorld = null; trackState.prevImg = null; }
   } catch (e) { /* transient inference errors are non-fatal */ }
@@ -1219,6 +1418,7 @@ function runFaceStep(now) {
       trackState.faceNeutral = false; trackState.fullRest = false;
       markSeen('face', now);
       trackState.lmFace = res.faceLandmarks[0];
+      skelUpdate('face', res.faceLandmarks[0], now);
       window.__MIRROR.counts.face++;
       const bs = blendDict(res);
       trackState.raw = {
@@ -1290,6 +1490,7 @@ function runHandStep(now) {
         trackState.handRelaxed[key] = false;
         markSeen(key === 'left' ? 'handL' : 'handR', now);
         trackState.lmHands[key] = res.landmarks[i];
+        skelUpdate(key === 'left' ? 'handL' : 'handR', res.landmarks[i], now);
         if (rig) {
           const hw = res.worldLandmarks?.[i];
           /* THE round-2 hand fix (research §3.1): Kalidokit's Hand.solve
@@ -1326,7 +1527,11 @@ function runHandStep(now) {
             if (!trackState.handStillRun) trackState.handStillRun = { left: 0, right: 0 };
             const effThresh = Math.min(0.035, Math.max(0.012, 0.02 * ((stepIntervalEMA.hands || 110) / 110)));
             if (m < effThresh) { trackState.handStillRun[key]++; trackState.handMoveRun[key] = 0; }
-            else { trackState.handMoveRun[key]++; if (trackState.handMoveRun[key] >= 2) trackState.handStillRun[key] = 0; }
+            /* Round 3: a DECISIVE position motion (>= 3x threshold —
+               still position-based, per the note below) releases the
+               hold on the FIRST moving solve; waiting for 2 solves at
+               hand cadence made real curls feel frozen. */
+            else { trackState.handMoveRun[key]++; if (trackState.handMoveRun[key] >= 2 || m > effThresh * 3) trackState.handStillRun[key] = 0; }
             handStill = trackState.handStillRun[key] > 0;
             /* NOTE: no rotation-based override of this hold. Fingertip
                POSITIONS are the ground truth — a real 0.4 rad finger
@@ -1397,6 +1602,7 @@ function updateStaleness(rig, nowMs) {
       && lastAny > 0 && nowMs - lastAny > staleMs('pose', 2500)) {
     restTargets(rig);
     trackState.fullRest = true;
+    rootHome = null; rootHomeAcc = null; rootSolvesSeen = 0; // re-home on the next appearance
   }
 }
 
@@ -1430,7 +1636,9 @@ function snapshotRig(rig) {
     return [+e.x.toFixed(3), +e.y.toFixed(3), +e.z.toFixed(3)];
   };
   const expr = (n) => rig.hasExpression(n) ? +(rig.exprCurrent.get(n) || 0).toFixed(3) : null;
+  const hipsNode = rig.getBone('hips');
   return {
+    hipsPos: hipsNode ? [+hipsNode.position.x.toFixed(3), +hipsNode.position.y.toFixed(3), +hipsNode.position.z.toFixed(3)] : null,
     hips: bone('hips'), spine: bone('spine'), head: bone('head'),
     rightUpperArm: bone('rightUpperArm'), leftUpperArm: bone('leftUpperArm'),
     rightLowerArm: bone('rightLowerArm'), leftLowerArm: bone('leftLowerArm'),
@@ -1469,8 +1677,23 @@ const SCHEDULES = [
   ['pose', 'pose', 'face', 'pose', 'hands', 'pose'],    // loaded: pose 2/3, face/hands shed
 ];
 let schedLevel = 0, schedIdx = 0, stepCostEMA = 16, stepsSinceEval = 0;
+/* Round 3: while a hand is actually in play (detected recently, or a
+   wrist clearly visible so a detection is imminent), hands get a much
+   larger share of the step budget — finger liveness is bounded by
+   hand-solve cadence, and the base patterns starve hands to 1/4 of
+   steps even while the user waves both hands at the camera. Pose stays
+   the largest share; face yields first. */
+const SCHEDULES_H = [
+  ['pose', 'hands', 'pose', 'hands', 'face'],          // pose 2/5, hands 2/5
+  ['pose', 'hands', 'pose', 'face', 'pose', 'hands'],  // pose 1/2, hands 1/3
+  ['pose', 'hands', 'pose', 'pose', 'face', 'pose'],   // pose 2/3, hands 1/6
+];
+function handsInPlay(nowMs) {
+  return partPresent('handL', nowMs) || partPresent('handR', nowMs)
+    || trackState.wristVis.left >= 0.5 || trackState.wristVis.right >= 0.5;
+}
 function nextModel() {
-  const pat = SCHEDULES[schedLevel];
+  const pat = (handsInPlay(performance.now()) ? SCHEDULES_H : SCHEDULES)[schedLevel];
   let m = pat[schedIdx % pat.length];
   schedIdx++;
   /* Wrist gating (research §4.2): if the pose step shows both wrists
@@ -1497,7 +1720,57 @@ const rateOf = (times, nowMs) => { const cut = nowMs - 1000; let n = 0; for (con
 const POSE_CONNECTIONS_FALLBACK = [[0, 1], [1, 2], [2, 3], [3, 7], [0, 4], [4, 5], [5, 6], [6, 8], [9, 10], [11, 12], [11, 13], [13, 15], [15, 17], [15, 19], [15, 21], [17, 19], [12, 14], [14, 16], [16, 18], [16, 20], [16, 22], [18, 20], [11, 23], [12, 24], [23, 24], [23, 25], [24, 26], [25, 27], [26, 28], [27, 29], [28, 30], [29, 31], [30, 32], [27, 31], [28, 32]];
 const HAND_CONNECTIONS_FALLBACK = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]];
 const FACE_OVAL_IDX = [10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109];
+/* ROUND 3 overlay state: per-part SMOOTHED landmark buffers + eased
+   alpha. The round-2 overlay drew the RAW detection of the moment with
+   a step alpha (0.95 fresh / 0.32 coasting / 0) — every inference
+   hiccup became a visible blink and every raw point shimmered. The
+   buffers below follow the same "held state" philosophy the character
+   itself uses: detections only FEED the buffer; the overlay draws the
+   buffer, so a part that is present-or-coasting is drawn continuously
+   from filtered positions. */
+const skelBuf = { pose: null, face: null, handL: null, handR: null };
+const skelBufAt = { pose: 0, face: 0, handL: 0, handR: 0 };
+const skelAlpha = { pose: 0, face: 0, handL: 0, handR: 0 };
+let _skelLastDraw = 0;
+function skelUpdate(part, lm, now) {
+  if (!lm || !lm.length) return;
+  const buf = skelBuf[part];
+  if (!buf || buf.length !== lm.length || now - skelBufAt[part] > lostAfterMs(part)) {
+    skelBuf[part] = lm.map((p) => ({ x: p.x, y: p.y })); // (re)acquire: snap
+  } else {
+    const dt = Math.min(0.25, Math.max(0.001, (now - skelBufAt[part]) / 1000));
+    const a = 1 - Math.exp(-dt / 0.05); // 50ms position smoothing
+    const dead = 0.0012;               // ~1px deadband kills static shimmer
+    const b = skelBuf[part];
+    for (let i = 0; i < lm.length; i++) {
+      if (!lm[i]) continue;
+      const dx = lm[i].x - b[i].x, dy = lm[i].y - b[i].y;
+      if (Math.abs(dx) > dead) b[i].x += dx * a;
+      if (Math.abs(dy) > dead) b[i].y += dy * a;
+    }
+  }
+  skelBufAt[part] = now;
+}
+
 let skelOn = true;
+/* Fix-round-3 instrumentation: per-draw overlay record — the alpha each
+   part was drawn with and the mean displacement of its drawn points
+   since the previous draw (point jitter, in thousandths of frame
+   width). This is how overlay "flicker" is counted, before and after. */
+const _skelPrev = {};
+let _skelLogAt = 0;
+function skelJitter(part, lm) {
+  if (!lm) { _skelPrev[part] = null; return null; }
+  const prev = _skelPrev[part];
+  let jit = null;
+  if (prev && prev.length === lm.length) {
+    let s = 0, n = 0;
+    for (let i = 0; i < lm.length; i++) { if (lm[i] && prev[i]) { s += Math.hypot(lm[i].x - prev[i].x, lm[i].y - prev[i].y); n++; } }
+    if (n) jit = +(s / n * 1000).toFixed(2);
+  }
+  _skelPrev[part] = lm.map((p) => (p ? { x: p.x, y: p.y } : null));
+  return jit;
+}
 function drawSkeleton() {
   if (!skelCtx) return;
   const cw = skelCanvas.clientWidth, ch = skelCanvas.clientHeight;
@@ -1515,7 +1788,22 @@ function drawSkeleton() {
   skelCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   skelCtx.clearRect(0, 0, cw, ch);
   const nowMs = performance.now();
-  const alphaFor = (part) => !partPresent(part, nowMs) ? 0 : (partCoasting(part, nowMs) ? 0.32 : 0.95);
+  /* ROUND 3: alpha is EASED toward its presence target (fast attack,
+     slow release) instead of stepping 0.95 <-> 0.32 <-> 0 at the
+     inference cadence — the step function WAS the visible blink, and
+     points come from the smoothed buffers (skelUpdate), never from
+     the raw detection of the moment. A coasting part stays drawn at
+     the dim target; a lost part fades out over ~0.5s instead of
+     vanishing between two frames. */
+  const dtDraw = _skelLastDraw ? Math.min(0.1, (nowMs - _skelLastDraw) / 1000) : 0.016;
+  _skelLastDraw = nowMs;
+  const alphaStep = (part) => {
+    const target = !partPresent(part, nowMs) ? 0 : (partCoasting(part, nowMs) ? 0.5 : 0.95);
+    const tau = target > skelAlpha[part] ? 0.06 : 0.3;
+    skelAlpha[part] += (target - skelAlpha[part]) * (1 - Math.exp(-dtDraw / tau));
+    if (target === 0 && skelAlpha[part] < 0.02) skelAlpha[part] = 0;
+    return skelAlpha[part];
+  };
   const drawSet = (lm, conns, color, dotR) => {
     skelCtx.strokeStyle = color; skelCtx.fillStyle = color; skelCtx.lineWidth = 1.8;
     skelCtx.beginPath();
@@ -1530,36 +1818,46 @@ function drawSkeleton() {
     for (const p of lm) { if (!p) continue; skelCtx.moveTo(X(p) + dotR, Y(p)); skelCtx.arc(X(p), Y(p), dotR, 0, 6.2832); }
     skelCtx.fill();
   };
-  const pa = alphaFor('pose');
-  if (pa > 0 && trackState.lmPose) {
+  const logRec = IS_TEST ? { t: Math.round(nowMs), pose: 0, handL: 0, handR: 0, face: 0, jitPose: null, jitHandL: null, jitHandR: null, jitFace: null } : null;
+  const pa = alphaStep('pose');
+  if (pa > 0.02 && skelBuf.pose) {
     skelCtx.globalAlpha = pa;
-    drawSet(trackState.lmPose, PoseLandmarker.POSE_CONNECTIONS || POSE_CONNECTIONS_FALLBACK, '#8dff2e', 2.1);
-  }
+    drawSet(skelBuf.pose, PoseLandmarker.POSE_CONNECTIONS || POSE_CONNECTIONS_FALLBACK, '#8dff2e', 2.1);
+    if (logRec) { logRec.pose = +pa.toFixed(2); logRec.jitPose = skelJitter('pose', skelBuf.pose); }
+  } else if (logRec) skelJitter('pose', null);
   for (const side of ['left', 'right']) {
-    const a = alphaFor(side === 'left' ? 'handL' : 'handR');
-    if (a > 0 && trackState.lmHands[side]) {
+    const part = side === 'left' ? 'handL' : 'handR';
+    const a = alphaStep(part);
+    if (a > 0.02 && skelBuf[part]) {
       skelCtx.globalAlpha = a;
-      drawSet(trackState.lmHands[side], HandLandmarker.HAND_CONNECTIONS || HAND_CONNECTIONS_FALLBACK, '#ffe93d', 1.6);
-    }
+      drawSet(skelBuf[part], HandLandmarker.HAND_CONNECTIONS || HAND_CONNECTIONS_FALLBACK, '#ffe93d', 1.6);
+      if (logRec) { logRec[part] = +a.toFixed(2); logRec[side === 'left' ? 'jitHandL' : 'jitHandR'] = skelJitter(part, skelBuf[part]); }
+    } else if (logRec) skelJitter(part, null);
   }
-  const fa = alphaFor('face');
-  if (fa > 0 && trackState.lmFace) {
+  const fa = alphaStep('face');
+  if (fa > 0.02 && skelBuf.face) {
     skelCtx.globalAlpha = fa;
     skelCtx.strokeStyle = '#8dff2e'; skelCtx.fillStyle = '#ffe93d'; skelCtx.lineWidth = 1.2;
     skelCtx.beginPath();
     FACE_OVAL_IDX.forEach((idx, i) => {
-      const p = trackState.lmFace[idx]; if (!p) return;
+      const p = skelBuf.face[idx]; if (!p) return;
       if (i === 0) skelCtx.moveTo(X(p), Y(p)); else skelCtx.lineTo(X(p), Y(p));
     });
     skelCtx.closePath(); skelCtx.stroke();
     skelCtx.beginPath();
     for (const idx of [1, 33, 263, 61, 291, 159, 386, 145, 374]) {
-      const p = trackState.lmFace[idx]; if (!p) continue;
+      const p = skelBuf.face[idx]; if (!p) continue;
       skelCtx.moveTo(X(p) + 1.4, Y(p)); skelCtx.arc(X(p), Y(p), 1.4, 0, 6.2832);
     }
     skelCtx.fill();
-  }
+    if (logRec) { logRec.face = +fa.toFixed(2); logRec.jitFace = skelJitter('face', skelBuf.face); }
+  } else if (logRec) skelJitter('face', null);
   skelCtx.globalAlpha = 1;
+  if (logRec && nowMs - _skelLogAt > 100) {
+    _skelLogAt = nowMs;
+    const L = window.__MIRROR.skelLog;
+    L.push(logRec); if (L.length > 3000) L.splice(0, L.length - 3000);
+  }
 }
 
 /* Inference runs in its OWN loop (round 2), not inside the render rAF:
@@ -1624,6 +1922,11 @@ function tick() {
   const dt = Math.min(clock.getDelta(), 0.05);
   const rig = currentRig;
   const nowMs = performance.now();
+  /* Calibration completes after ~2.2s of held T-pose with at least 3
+     pose solves averaged (30s hard cap so the UI can never hang). */
+  if (calib.active && nowMs - calib.startedAt > 2200 && (calib.poseSolves >= 3 || nowMs - calib.startedAt > 30000)) {
+    finalizeCalibration();
+  }
   window.__MIRROR.renderFrames++;
   renderTimes.push(nowMs);
   while (renderTimes.length && renderTimes[0] < nowMs - 1500) renderTimes.shift();
@@ -1743,6 +2046,7 @@ $('btnSkel').addEventListener('click', () => {
   window.__MIRROR.skelOn = skelOn;
   $('btnSkel').textContent = skelOn ? '🦴 الهيكل: يعمل' : '🦴 الهيكل: مطفي';
 });
+$('btnCalib').addEventListener('click', () => startCalibration());
 pipWrap.addEventListener('click', () => { pipWrap.classList.toggle('big'); });
 $('btnResetPose').addEventListener('click', () => {
   if (!currentRig) return;
@@ -1763,6 +2067,26 @@ $('btnResetPose').addEventListener('click', () => {
 if (IS_TEST) {
   window.__MIRROR.loadCharacterFile = loadCharacterFile;
   window.__MIRROR.extractFromZip = extractFromZip;
+  /* Fix-round-3: deterministic solve injection — feed applyPose /
+     applyHands synthetic Kalidokit-shaped results so calibration,
+     gain staging and step response can be measured without depending
+     on sandbox inference cadence. Gates are forced open; the real
+     pipeline's stillness gates keep it from fighting back on the
+     frozen clip these tests run against. */
+  const ALL_GATES = { torso: true, leftArm: true, rightArm: true, leftLeg: true, rightLeg: true };
+  window.__MIRROR.debugPose = (rp) => { if (currentRig && rp) applyPose(currentRig, rp, ALL_GATES, null); };
+  window.__MIRROR.startCalibration = startCalibration;
+  window.__MIRROR.debugHands = (rh, side) => { if (currentRig && rh) applyHands(currentRig, rh, side, null); };
+  window.__MIRROR.getTarget = (bone) => {
+    const t = currentRig?.targets.get(bone);
+    return t ? [+t.q.x.toFixed(3), +t.q.y.toFixed(3), +t.q.z.toFixed(3), +t.q.w.toFixed(3)] : null;
+  };
+  window.__MIRROR.getBoneEuler = (bone) => {
+    const b = currentRig?.getBone(bone);
+    if (!b) return null;
+    const e = new THREE.Euler().setFromQuaternion(b.quaternion, 'XYZ');
+    return [+e.x.toFixed(3), +e.y.toFixed(3), +e.z.toFixed(3)];
+  };
 }
 
 /* boot: default character + render loop; test mode auto-starts */
