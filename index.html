@@ -43,6 +43,7 @@
   <!-- camera self-view (picture in picture) -->
   <div id="pipWrap" hidden>
     <video id="pip" autoplay playsinline muted></video>
+    <canvas id="skelCanvas"></canvas>
     <div id="pipLabel">أنت</div>
   </div>
 
@@ -50,6 +51,7 @@
   <footer id="controls">
     <button id="btnLoadChar" class="ctlBtn">📂 تحميل شخصية</button>
     <button id="btnTogglePip" class="ctlBtn">🎥 الكاميرا</button>
+    <button id="btnSkel" class="ctlBtn">🦴 الهيكل: يعمل</button>
     <button id="btnResetPose" class="ctlBtn">↺ إعادة الضبط</button>
     <input type="file" id="fileChar" accept=".vrm,.glb,.fbx,.zip" hidden>
   </footer>
