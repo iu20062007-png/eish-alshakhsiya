@@ -11,14 +11,12 @@ only the APK uses this bundle. Full diagnosis: ../STATUS.md,
 "APK SHELL REBUILD" addendum.
 
 ## Build
-
 ```
 npm ci
 npm run build        # node build.mjs (esbuild) -> dist/app.bundle.js
 ```
-
 - Entry: `entry.js` → `jszip-global.js` (publishes `window.JSZip`,
-  which the web layout gets from a CDN script tag) → `../app/js/app.js`
+  which the web layout gets from a CDN script tag) → `../js/app.js`
   (the unmodified web source).
 - Pinned versions match the web importmap exactly (three 0.170.0,
   @pixiv/three-vrm 3.4.0, kalidokit 1.1.5, @mediapipe/tasks-vision
@@ -30,10 +28,8 @@ npm run build        # node build.mjs (esbuild) -> dist/app.bundle.js
   the vendored local paths, as it did for `app.js` before.
 
 ## Verify
-
 Stage the APK layout (see STATUS.md) into `dist-apk/`, then from
 `../tests/`:
-
 ```
 node probe-bundle-boot.js     # plain start screen reaches ready
 node run-bundle-tests.js all  # the fix-round-6 suite vs the bundle
