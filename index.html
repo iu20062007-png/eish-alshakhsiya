@@ -68,6 +68,15 @@
       <p class="privacy">🔒 كل المعالجة تصير بجهازك نفسه — الكاميرا ما تنرسل لأي مكان.</p>
       <button id="btnStart">ابدأ</button>
       <div id="loadProgress"></div>
+      <!-- fix round 5: live startup diagnostics — every step, on screen -->
+      <div id="diagPanel" hidden>
+        <div class="diagTitle">خطوات بدء التشغيل</div>
+        <ul id="diagList"></ul>
+        <div id="diagBtns" hidden>
+          <button id="btnCompat" class="ctlBtn">وضع التوافق</button>
+          <button id="btnDiagRetry" class="ctlBtn">إعادة المحاولة</button>
+        </div>
+      </div>
       <button id="btnLoadChar2" class="linkBtn">أو حمّل ملف شخصية (VRM / GLB / FBX / ZIP) من جهازك</button>
       <button id="btnConvert2" class="linkBtn">أو حوّل صورة شخصية إلى مجسّم 3D</button>
     </div>
@@ -82,22 +91,52 @@
       <p class="privacy">⏳ التحويل يصير على معالج مجاني مشترك — ياخذ دقائق، والحصة اليومية محدودة. الصورة تنرسل لخدمة التحويل فقط حتى يتولّد المجسّم، وبعدها ينزّل المجسّم لجهازك.</p>
       <img id="convertPreview" alt="الصورة المختارة" hidden>
       <div class="convertBtns">
-        <button id="btnPickImage" class="ctlBtn">📷 اختر صورة</button>
+        <!-- fix round 5: a REAL label bound to the file input — the
+             gallery opens from the label's native activation (a true
+             user gesture), not from a scripted input.click() -->
+        <label id="btnPickImage" class="ctlBtn" for="fileImage">📷 اختر صورة</label>
         <button id="btnDoConvert" disabled>حوّلها إلى 3D</button>
       </div>
       <div id="convertProgress"></div>
       <button id="btnConvertClose" class="linkBtn">إغلاق</button>
-      <input type="file" id="fileImage" accept="image/*" hidden>
+      <input type="file" id="fileImage" accept="image/*" class="srOnly">
     </div>
   </div>
 
   <script type="module" src="js/app.js"></script>
 <script>
   if ('serviceWorker' in navigator) {
+    /* Fix round 5 — stale-cache immunity: when a NEW service
+       worker takes control of an already-open page, reload ONCE
+       so the new build is what the user actually sees (Baqer kept
+       being served the old build: «هذا قديم»). The very first
+       install (no previous controller) must NOT reload. */
+    var hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      if (!hadController) return;
+      try {
+        if (sessionStorage.getItem('swReloaded')) return;
+        sessionStorage.setItem('swReloaded', '1');
+      } catch (e) { /* private mode: reload anyway, once per event */ }
+      location.reload();
+    });
     window.addEventListener('load', function () {
       navigator.serviceWorker.register('sw.js').catch(function () {});
     });
   }
+  /* Fix round 5 — module-load watchdog: app.js is an ES module
+     fed from CDNs; if those imports fail, no app code ever runs
+     and the old screen sat at «جارٍ التحضير…» forever. This
+     plain inline script is the only thing that can still speak
+     in that case, so it says what stalled, on screen. */
+  setTimeout(function () {
+    if (!window.__MIRROR) {
+      var el = document.getElementById('loadProgress');
+      if (el) el.textContent = '⚠️ تعذّر تحميل مكتبات التطبيق — تحقق من اتصال الإنترنت وحدّث الصفحة';
+      var st = document.getElementById('statusLine');
+      if (st) st.textContent = 'تعذّر تحميل المكتبات';
+    }
+  }, 25000);
 </script>
 </body>
 </html>
