@@ -8,15 +8,20 @@
    were already here; the missing half was page-side — index.html
    now reloads ONCE on controllerchange so a fresh build takes
    over on the next visit instead of the user being served the
-   old cache («هذا قديم»). Cache bumped to v8 for this round. */
-/* Fix round 6: Cache bumped to v9. */
-const CACHE_NAME = 'eish-alshakhsiya-v9';
+   old cache («هذا قديم»). Cache bumped to v8 for this round.
+   APK shell rebuild (cache v10): the APK entry index-apk.html +
+   its single classic bundle js/app.bundle.js join the shell
+   list; install settles per file, so on the plain web build a
+   missing bundle entry can never break the install. */
+const CACHE_NAME = 'eish-alshakhsiya-v10';
 
 const APP_SHELL = [
   './',
   './index.html',
+  './index-apk.html',
   './css/style.css',
   './js/app.js',
+  './js/app.bundle.js',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',
