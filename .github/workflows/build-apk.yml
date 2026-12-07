@@ -37,16 +37,16 @@ jobs:
           cp manifest.webmanifest www/ 2>/dev/null || true
           cp sw.js www/ 2>/dev/null || true
           fetch_npm() {
-              local spec="$1" dest="$2"
-              local tarball
-              tarball=$(curl -fsSL "https://registry.npmjs.org/${spec%@*}/${spec##*@}" | python3 -c "import sys,json;print(json.load(sys.stdin)['dist']['tarball'])")
-              echo "Downloading $spec from $tarball"
-              rm -rf /tmp/npm-pkg
-              mkdir -p /tmp/npm-pkg
-              curl -fsSL -o /tmp/npm-pkg/pkg.tgz "$tarball"
-              tar -xzf /tmp/npm-pkg/pkg.tgz -C /tmp/npm-pkg
-              mkdir -p "$dest"
-              cp -r /tmp/npm-pkg/package/. "$dest"/
+            local spec="$1" dest="$2"
+            local tarball
+            tarball=$(curl -fsSL "https://registry.npmjs.org/${spec%@*}/${spec##*@}" | python3 -c "import sys,json; print(json.load(sys.stdin)['dist']['tarball'])")
+            echo "Downloading $spec from $tarball"
+            rm -rf /tmp/npm-pkg
+            mkdir -p /tmp/npm-pkg
+            curl -fsSL -o /tmp/npm-pkg/pkg.tgz "$tarball"
+            tar -xzf /tmp/npm-pkg/pkg.tgz -C /tmp/npm-pkg
+            mkdir -p "$dest"
+            cp -r /tmp/npm-pkg/package/. "$dest"/
           }
           fetch_npm "three@0.170.0" "www/vendor/npm/three@0.170.0"
           fetch_npm "@pixiv/three-vrm@3.4.0" "www/vendor/npm/@pixiv/three-vrm@3.4.0"
@@ -57,7 +57,7 @@ jobs:
           echo "Model URLs found:"
           cat /tmp/model_urls.txt
           while IFS= read -r url; do [ -n "$url" ] || continue; echo "Downloading model $url"; curl -fsSL -o "www/models/$(basename "$url")" "$url"; done < /tmp/model_urls.txt
-          while IFS= read -r url; do [ -n "$url" ] || continue; sed -i "s|$url|models/$(basename "$url")|g" www/index.html www/js/app.js; done < /tmp/model_urls.txt
+          while IFS= read -r url; do [ -n "$url" ] || continue; sed -i "s|$url|models/$(basename "$url")|g" www/js/app.js; done < /tmp/model_urls.txt
           sed -i 's|https://cdn.jsdelivr.net/npm/|vendor/npm/|g' www/index.html www/js/app.js
           echo "Remaining external URLs in app files (should be none):"
           grep -R -n "https://" www/index.html www/js/app.js www/css || echo "none"
@@ -78,13 +78,16 @@ jobs:
       - name: Generate Android WebView app
         run: |
           set -e
-          mkdir -p android/app/src/main/assets/www android/app/src/main/java/com/iu20062007/eishalshakhsiya android/app/src/main/res/mipmap-mdpi android/app/src/main/res/mipmap-hdpi android/app/src/main/res/mipmap-xhdpi android/app/src/main/res/mipmap-xxhdpi android/app/src/main/res/mipmap-xxxhdpi android/app/src/main/res/values android/app/src/main/res/drawable
-          cp -r www android/app/src/main/assets/
-          ls -R android/app/src/main/assets | head -n 100
-          if [ -f icons/icon-192.png ]; then
-            for d in mdpi hdpi xhdpi xxhdpi; do cp icons/icon-192.png "android/app/src/main/res/mipmap-$d/ic_launcher.png"; done
-            cp icons/icon-512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-          fi
+          mkdir -p android/app/src/main/java/com/iu20062007/eishalshakhsiya
+          mkdir -p android/app/src/main/res/values
+          mkdir -p android/app/src/main/assets
+          for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do mkdir -p "android/app/src/main/res/mipmap-$d"; done
+          test -f icons/icon-192.png
+          test -f icons/icon-512.png
+          for d in mdpi hdpi xhdpi xxhdpi; do cp icons/icon-192.png "android/app/src/main/res/mipmap-$d/ic_launcher.png"; done
+          cp icons/icon-512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          cp icons/icon-512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+          cp -r www android/app/src/main/assets/www
           cat > android/settings.gradle <<'EOF'
           pluginManagement {
               repositories {
@@ -109,6 +112,11 @@ jobs:
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
           EOF
+          cat > android/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
           cat > android/app/build.gradle <<'EOF'
           plugins {
               id("com.android.application")
@@ -126,7 +134,7 @@ jobs:
               }
               buildTypes {
                   release {
-                      isMinifyEnabled = false
+                      minifyEnabled = false
                   }
               }
               compileOptions {
@@ -140,24 +148,20 @@ jobs:
           dependencies {
               implementation("androidx.core:core-ktx:1.13.1")
               implementation("androidx.appcompat:appcompat:1.7.0")
-              implementation("androidx.activity:activity-ktx:1.9.2")
-              implementation("androidx.webkit:webkit:1.12.1")
+              implementation("androidx.webkit:webkit:1.9.0")
           }
-          EOF
-          cat > android/gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx2048m
-          android.useAndroidX=true
-          android.nonTransitiveRClass=true
           EOF
           cat > android/app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <uses-permission android:name="android.permission.CAMERA" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
-              <uses-permission android:name="android.permission.INTERNET" />
-              <application android:allowBackup="true" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:label="@string/app_name" android:theme="@style/Theme.EishAlshakhsiya" android:usesCleartextTraffic="true">
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <uses-feature android:name="android.hardware.microphone" android:required="false" />
+              <application android:allowBackup="true" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:label="عيش الشخصية" android:supportsRtl="true" android:theme="@style/Theme.EishAlshakhsiya">
                   <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
@@ -166,6 +170,21 @@ jobs:
                   </activity>
               </application>
           </manifest>
+          EOF
+          cat > android/app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">عيش الشخصية</string>
+          </resources>
+          EOF
+          cat > android/app/src/main/res/values/themes.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.EishAlshakhsiya" parent="Theme.AppCompat.Light.NoActionBar">
+                  <item name="android:windowFullscreen">true</item>
+                  <item name="android:windowNoTitle">true</item>
+              </style>
+          </resources>
           EOF
           cat > android/app/src/main/java/com/iu20062007/eishalshakhsiya/MainActivity.kt <<'EOF'
           package com.iu20062007.eishalshakhsiya
@@ -188,7 +207,6 @@ jobs:
           import androidx.core.content.ContextCompat
           import androidx.webkit.WebViewAssetLoader
           import androidx.webkit.WebViewClientCompat
-
           class MainActivity : AppCompatActivity() {
               private lateinit var webView: WebView
               private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -205,7 +223,7 @@ jobs:
                       callback?.onReceiveValue(null)
                   }
               }
-              private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results -> loadSite() }
+              private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { loadSite() }
               @SuppressLint("SetJavaScriptEnabled")
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
@@ -237,7 +255,7 @@ jobs:
                           val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
                           intent.addCategory(Intent.CATEGORY_OPENABLE)
                           intent.type = "*/*"
-                          intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("model/gltf-binary", "model/vnd.gltf+json", "application/octet-stream", "application/json"))
+                          intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("model/gltf-binary", "model/vnd.gltf+json", "application/octet-stream", "application/zip", "application/x-zip-compressed"))
                           intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
                           filePickerLauncher.launch(Intent.createChooser(intent, "تحميل شخصية"))
                           return true
@@ -247,60 +265,45 @@ jobs:
                   val missing = needed.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
                   if (missing.isEmpty()) { loadSite() } else { permissionLauncher.launch(missing.toTypedArray()) }
               }
-
               private fun loadSite() {
                   if (webView.url == null) { webView.loadUrl("https://appassets.androidplatform.net/assets/www/index.html") }
               }
-
               override fun onBackPressed() {
                   if (webView.canGoBack()) { webView.goBack() } else { super.onBackPressed() }
               }
-
               override fun onDestroy() {
                   webView.destroy()
                   super.onDestroy()
               }
           }
           EOF
-          cat > android/app/src/main/res/values/strings.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="app_name">عيش الشخصية</string>
-          </resources>
-          EOF
-          cat > android/app/src/main/res/values/themes.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <style name="Theme.EishAlshakhsiya" parent="Theme.AppCompat.DayNight.NoActionBar">
-                  <item name="android:windowFullscreen">true</item>
-                  <item name="android:windowBackground">@android:color/black</item>
-              </style>
-          </resources>
-          EOF
-          ls -R android/app/src/main/assets | head -n 100
+          find android -type f | sort
       - name: Build debug APK
         run: |
-          set -e
-          ls /usr/local/lib/android/sdk/cmdline-tools/latest/bin/
-          curl -fsSL -o /tmp/gradle-8.7.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
-          unzip -q /tmp/gradle-8.7.zip -d /tmp
+          curl -L -o /tmp/gradle-8.7-bin.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
+          unzip -q /tmp/gradle-8.7-bin.zip -d /tmp
+          export PATH="/tmp/gradle-8.7/bin:$PATH"
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
           cd android
-          /tmp/gradle-8.7/bin/gradle :app:assembleDebug --offline
+          gradle assembleDebug --stacktrace
           ls -lh app/build/outputs/apk/debug/
+          cp app/build/outputs/apk/debug/app-debug.apk eish-alshakhsiya-v1.1.apk
+          ls -lh eish-alshakhsiya-v1.1.apk
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: eish-alshakhsiya-v1.1-debug
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: eish-alshakhsiya-v1.1
+          path: android/eish-alshakhsiya-v1.1.apk
+          if-no-files-found: error
       - name: Publish release v1.1
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.1
-          name: Release v1.1
+          name: عيش الشخصية — APK
           body: |
-            تحديث شامل: جميع ملفات التطبيق والمكتبات والنماذج مضمّنة داخل APK وتعمل دون إنترنت ودون الاعتماد على متصفح.
-            كل ملفات التطبيق والمكتبات ونماذج MediaPipe مضمّنة داخل APK، ويعمل دون إنترنت ودون Chrome، مع دعم الكاميرا والصوت.
-          draft: false
-          prerelease: false
-          files: android/app/build/outputs/apk/debug/app-debug.apk
-          make_latest: true
+            تطبيق «عيش الشخصية» v1.1 — نسخة WebView أصلية كاملة دون اتصال بالإنترنت.
+            كل ملفات التطبيق والمكتبات ونماذج MediaPipe مضمّنة داخل APK، ويعمل دون إنترنت ودون Chrome، مع دعم الكاميرا واختيار الملفات (.vrm/.glb/.fbx/.zip).
+            ثبّت ملف APK المرفق على هاتف أندرويد.
+          files: android/eish-alshakhsiya-v1.1.apk
+          fail_on_unmatched_files: true
