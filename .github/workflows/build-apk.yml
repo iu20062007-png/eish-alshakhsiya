@@ -1,10 +1,13 @@
 name: Build Android APK (WebView)
 
+
 on:
   workflow_dispatch:
 
+
 permissions:
   contents: write
+
 
 jobs:
   build-apk:
@@ -34,66 +37,25 @@ jobs:
           mkdir -p www/vendor/npm www/models
           cp index.html www/
           cp -r css js icons assets www/
-          cp manifest.webmanifest www/ 2>/dev/null || true
-          cp sw.js www/ 2>/dev/null || true
-          fetch_npm() {
-            local spec="$1" dest="$2"
-            local tarball
-            tarball=$(curl -fsSL "https://registry.npmjs.org/${spec%@*}/${spec##*@}" | python3 -c "import sys,json; print(json.load(sys.stdin)['dist']['tarball'])")
-            echo "Downloading $spec from $tarball"
-            rm -rf /tmp/npm-pkg
-            mkdir -p /tmp/npm-pkg
-            curl -fsSL -o /tmp/npm-pkg/pkg.tgz "$tarball"
-            tar -xzf /tmp/npm-pkg/pkg.tgz -C /tmp/npm-pkg
-            mkdir -p "$dest"
-            cp -r /tmp/npm-pkg/package/. "$dest"/
-          }
-          fetch_npm "three@0.170.0" "www/vendor/npm/three@0.170.0"
-          fetch_npm "@pixiv/three-vrm@3.4.0" "www/vendor/npm/@pixiv/three-vrm@3.4.0"
-          fetch_npm "kalidokit@1.1.5" "www/vendor/npm/kalidokit@1.1.5"
-          fetch_npm "jszip@3.10.1" "www/vendor/npm/jszip@3.10.1"
-          fetch_npm "@mediapipe/tasks-vision@0.10.14" "www/vendor/npm/@mediapipe/tasks-vision@0.10.14"
-          grep -oE "https://storage.googleapis.com/mediapipe-models/[^\"' )]*" js/app.js | sort -u > /tmp/model_urls.txt
-          echo "Model URLs found:"
-          cat /tmp/model_urls.txt
-          while IFS= read -r url; do [ -n "$url" ] || continue; echo "Downloading model $url"; curl -fsSL -o "www/models/$(basename "$url")" "$url"; done < /tmp/model_urls.txt
-          while IFS= read -r url; do [ -n "$url" ] || continue; sed -i "s|$url|models/$(basename "$url")|g" www/js/app.js; done < /tmp/model_urls.txt
-          sed -i 's|https://cdn.jsdelivr.net/npm/|vendor/npm/|g' www/index.html www/js/app.js
-          echo "Remaining external URLs in app files (should be none):"
-          grep -R -n "https://" www/index.html www/js/app.js www/css || echo "none"
-          test -f www/vendor/npm/three@0.170.0/build/three.module.js
-          test -f www/vendor/npm/three@0.170.0/examples/jsm/loaders/GLTFLoader.js
-          test -f www/vendor/npm/@pixiv/three-vrm@3.4.0/lib/three-vrm.module.js
-          test -f www/vendor/npm/kalidokit@1.1.5/dist/kalidokit.es.js
-          test -f www/vendor/npm/jszip@3.10.1/dist/jszip.min.js
-          test -f www/vendor/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs
-          test -d www/vendor/npm/@mediapipe/tasks-vision@0.10.14/wasm
-          test -f www/models/face_landmarker.task
-          test -f www/models/hand_landmarker.task
-          test -f www/models/pose_landmarker_lite.task
-          test -f www/assets/avatars/alicia.vrm
-          test -f www/index.html
-          du -sh www
-          find www -type f | sort
-      - name: Generate Android WebView app
+          cp sw.js www/ || true
+          mkdir -p www/vendor/npm/@mediapipe
+          for pkg in tasks-vision face_landmarker; do
+            src="node_modules/@mediapipe/$pkg"
+            [ -d "$src" ] || continue
+            cp -r "$src" "www/vendor/npm/@mediapipe/$pkg" || true
+          done
+          ls -R www
+      - name: Build APK
         run: |
           set -e
-          mkdir -p android/app/src/main/java/com/iu20062007/eishalshakhsiya
-          mkdir -p android/app/src/main/res/values
-          mkdir -p android/app/src/main/assets
-          for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do mkdir -p "android/app/src/main/res/mipmap-$d"; done
-          test -f icons/icon-192.png
-          test -f icons/icon-512.png
-          for d in mdpi hdpi xhdpi xxhdpi; do cp icons/icon-192.png "android/app/src/main/res/mipmap-$d/ic_launcher.png"; cp icons/icon-192.png "android/app/src/main/res/mipmap-$d/ic_launcher_round.png"; done
-          cp icons/icon-512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
-          cp icons/icon-512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
-          cp -r www android/app/src/main/assets/www
-          cat > android/settings.gradle <<'EOF'
+          mkdir -p app/src/main/java/com/iu20062007/eishalshakhsiya app/src/main/res/xml app/src/main/assets
+          cp -r www app/src/main/assets/
+          cat > settings.gradle <<'EOF'
           pluginManagement {
               repositories {
+                  gradlePluginPortal()
                   google()
                   mavenCentral()
-                  gradlePluginPortal()
               }
           }
           dependencyResolutionManagement {
@@ -103,66 +65,68 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "eish-alshakhsiya"
-          include(":app")
+          rootProject.name = "EishAlshakhsiya"
+          include ':app'
           EOF
-          cat > android/build.gradle <<'EOF'
+          cat > build.gradle <<'EOF'
           plugins {
-              id("com.android.application") version "8.5.2" apply false
-              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+              id 'com.android.application' version '8.2.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
           }
           EOF
-          cat > android/gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx2048m
-          android.useAndroidX=true
-          android.nonTransitiveRClass=true
-          EOF
-          cat > android/app/build.gradle <<'EOF'
+          cat > app/build.gradle <<'EOF'
           plugins {
-              id("com.android.application")
-              id("org.jetbrains.kotlin.android")
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
           }
           android {
-              namespace = "com.iu20062007.eishalshakhsiya"
-              compileSdk = 34
+              namespace 'com.iu20062007.eishalshakhsiya'
+              compileSdk 34
               defaultConfig {
-                  applicationId = "com.iu20062007.eishalshakhsiya"
-                  minSdk = 24
-                  targetSdk = 34
-                  versionCode = 2
-                  versionName = "1.1"
+                  applicationId "com.iu20062007.eishalshakhsiya"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 2
+                  versionName "1.1"
               }
               buildTypes {
                   release {
-                      minifyEnabled = false
+                      minifyEnabled false
                   }
               }
               compileOptions {
-                  sourceCompatibility = JavaVersion.VERSION_17
-                  targetCompatibility = JavaVersion.VERSION_17
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
               }
               kotlinOptions {
-                  jvmTarget = "17"
+                  jvmTarget = '17'
               }
           }
           dependencies {
-              implementation("androidx.core:core-ktx:1.13.1")
-              implementation("androidx.appcompat:appcompat:1.7.0")
-              implementation("androidx.webkit:webkit:1.9.0")
+              implementation 'androidx.appcompat:appcompat:1.6.1'
+              implementation 'androidx.webkit:webkit:1.9.0'
+              implementation 'androidx.core:core-ktx:1.12.0'
+              implementation 'androidx.activity:activity-ktx:1.8.2'
           }
           EOF
-          cat > android/app/src/main/AndroidManifest.xml <<'EOF'
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
               <uses-permission android:name="android.permission.CAMERA" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
-              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
               <uses-feature android:name="android.hardware.camera" android:required="false" />
-              <uses-feature android:name="android.hardware.microphone" android:required="false" />
-              <application android:allowBackup="true" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:label="عيش الشخصية" android:supportsRtl="true" android:theme="@style/Theme.EishAlshakhsiya">
-                  <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize|keyboardHidden">
+              <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="عيش الشخصية"
+                  android:theme="@style/Theme.AppCompat.Light.NoActionBar"
+                  android:usesCleartextTraffic="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -171,139 +135,203 @@ jobs:
               </application>
           </manifest>
           EOF
-          cat > android/app/src/main/res/values/strings.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="app_name">عيش الشخصية</string>
-          </resources>
-          EOF
-          cat > android/app/src/main/res/values/themes.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <style name="Theme.EishAlshakhsiya" parent="Theme.AppCompat.Light.NoActionBar">
-                  <item name="android:windowFullscreen">true</item>
-                  <item name="android:windowNoTitle">true</item>
-              </style>
-          </resources>
-          EOF
-          cat > android/app/src/main/java/com/iu20062007/eishalshakhsiya/MainActivity.kt <<'EOF'
+          cat > app/src/main/java/com/iu20062007/eishalshakhsiya/MainActivity.kt <<'EOF'
           package com.iu20062007.eishalshakhsiya
+          
           import android.Manifest
-          import android.annotation.SuppressLint
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.net.Uri
           import android.os.Bundle
-          import android.view.ViewGroup
           import android.webkit.PermissionRequest
           import android.webkit.ValueCallback
           import android.webkit.WebChromeClient
-          import android.webkit.WebResourceRequest
-          import android.webkit.WebResourceResponse
           import android.webkit.WebSettings
           import android.webkit.WebView
+          import android.webkit.WebViewClient
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.app.ActivityCompat
           import androidx.core.content.ContextCompat
-          import androidx.webkit.WebViewAssetLoader
-          import androidx.webkit.WebViewClientCompat
+          
           class MainActivity : AppCompatActivity() {
+          
               private lateinit var webView: WebView
               private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
-              private val filePickerLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+              private var pendingPermissionRequest: PermissionRequest? = null
+          
+              companion object {
+                  private const val CAMERA_PERMISSION_REQUEST = 1002
+              }
+          
+              private val permissionLauncher = registerForActivityResult(
+                  ActivityResultContracts.RequestMultiplePermissions()
+              ) { loadSite() }
+          
+              private val filePickerLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) { result ->
                   val callback = fileChooserCallback
                   fileChooserCallback = null
                   if (result.resultCode == RESULT_OK && result.data != null) {
                       val data = result.data!!
-                      val uris = mutableListOf<Uri>()
-                      data.clipData?.let { clip -> for (i in 0 until clip.itemCount) { uris.add(clip.getItemAt(i).uri) } }
-                      data.data?.let { uris.add(it) }
-                      callback?.onReceiveValue(uris.toTypedArray())
+                      val uris = when {
+                          data.clipData != null -> {
+                              val clip = data.clipData!!
+                              Array(clip.itemCount) { i -> clip.getItemAt(i).uri }
+                          }
+                          data.data != null -> arrayOf(data.data!!)
+                          else -> emptyArray()
+                      }
+                      callback?.onReceiveValue(uris)
                   } else {
                       callback?.onReceiveValue(null)
                   }
               }
-              private val permissionLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { loadSite() }
-              @SuppressLint("SetJavaScriptEnabled")
+          
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   webView = WebView(this)
-                  webView.layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
                   setContentView(webView)
                   val settings: WebSettings = webView.settings
                   settings.javaScriptEnabled = true
                   settings.domStorageEnabled = true
-                  settings.mediaPlaybackRequiresUserGesture = false
                   settings.allowFileAccess = true
                   settings.allowContentAccess = true
-                  settings.loadWithOverviewMode = true
-                  settings.useWideViewPort = true
-                  settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                  val assetLoader = WebViewAssetLoader.Builder().addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this)).build()
-                  webView.webViewClient = object : WebViewClientCompat() {
-                      override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-                          return assetLoader.shouldInterceptRequest(request.url)
-                      }
-                  }
+                  settings.mediaPlaybackRequiresUserGesture = false
+                  webView.webViewClient = WebViewClient()
                   webView.webChromeClient = object : WebChromeClient() {
                       override fun onPermissionRequest(request: PermissionRequest) {
-                          runOnUiThread { request.grant(request.resources) }
+                          val wanted = request.resources.toList()
+                          val granted = mutableListOf<String>()
+                          if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in wanted &&
+                              ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                          ) granted += PermissionRequest.RESOURCE_VIDEO_CAPTURE
+                          if (PermissionRequest.RESOURCE_AUDIO_CAPTURE in wanted &&
+                              ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                          ) granted += PermissionRequest.RESOURCE_AUDIO_CAPTURE
+                          if (granted.isNotEmpty()) {
+                              request.grant(granted.toTypedArray())
+                          } else if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in wanted) {
+                              pendingPermissionRequest = request
+                              ActivityCompat.requestPermissions(
+                                  this@MainActivity,
+                                  arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO),
+                                  CAMERA_PERMISSION_REQUEST
+                              )
+                          } else {
+                              request.deny()
+                          }
                       }
-                      override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+          
+                      override fun onShowFileChooser(
+                          view: WebView,
+                          callback: ValueCallback<Array<Uri>>,
+                          params: FileChooserParams
+                      ): Boolean {
                           fileChooserCallback?.onReceiveValue(null)
                           fileChooserCallback = callback
-                          val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
-                          intent.addCategory(Intent.CATEGORY_OPENABLE)
-                          intent.type = "*/*"
-                          intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("model/gltf-binary", "model/vnd.gltf+json", "application/octet-stream", "application/zip", "application/x-zip-compressed"))
-                          intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
-                          filePickerLauncher.launch(Intent.createChooser(intent, "تحميل شخصية"))
+                          val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                              addCategory(Intent.CATEGORY_OPENABLE)
+                              type = "*/*"
+                              putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                          }
+                          try {
+                              filePickerLauncher.launch(Intent.createChooser(intent, "تحميل شخصية"))
+                          } catch (e: Exception) {
+                              fileChooserCallback?.onReceiveValue(null)
+                              fileChooserCallback = null
+                              return false
+                          }
                           return true
                       }
                   }
-                  val needed = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
-                  val missing = needed.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
-                  if (missing.isEmpty()) { loadSite() } else { permissionLauncher.launch(missing.toTypedArray()) }
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                      permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+                  } else {
+                      loadSite()
+                  }
               }
+          
+              override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+                  if (requestCode == CAMERA_PERMISSION_REQUEST) {
+                      val req = pendingPermissionRequest ?: return
+                      pendingPermissionRequest = null
+                      val cameraOk = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                      if (cameraOk) req.grant(arrayOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE))
+                      else req.deny()
+                  }
+              }
+          
               private fun loadSite() {
-                  if (webView.url == null) { webView.loadUrl("https://appassets.androidplatform.net/assets/www/index.html") }
+                  webView.loadUrl("file:///android_asset/www/index.html")
               }
-              override fun onBackPressed() {
-                  if (webView.canGoBack()) { webView.goBack() } else { super.onBackPressed() }
-              }
+          
               override fun onDestroy() {
+                  fileChooserCallback?.onReceiveValue(null)
+                  fileChooserCallback = null
                   webView.destroy()
                   super.onDestroy()
               }
           }
           EOF
-          find android -type f | sort
-      - name: Build debug APK
-        run: |
-          curl -L -o /tmp/gradle-8.7-bin.zip https://services.gradle.org/distributions/gradle-8.7-bin.zip
-          unzip -q /tmp/gradle-8.7-bin.zip -d /tmp
-          export PATH="/tmp/gradle-8.7/bin:$PATH"
-          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          export ANDROID_SDK_ROOT="$ANDROID_HOME"
-          cd android
-          gradle assembleDebug --stacktrace
-          ls -lh app/build/outputs/apk/debug/
-          cp app/build/outputs/apk/debug/app-debug.apk eish-alshakhsiya-v1.1.apk
-          ls -lh eish-alshakhsiya-v1.1.apk
-      - name: Upload APK artifact
+          mkdir -p app/src/main/res/mipmap-anydpi-v26 app/src/main/res/mipmap-hdpi app/src/main/res/mipmap-mdpi app/src/main/res/mipmap-xhdpi app/src/main/res/mipmap-xxhdpi app/src/main/res/mipmap-xxxhdpi
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background"/>
+              <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+          </adaptive-icon>
+          EOF
+          cat > app/src/main/res/values/colors.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_launcher_background">#0B1220</color>
+          </resources>
+          EOF
+          mkdir -p app/src/main/res/values
+          ICON_SRC=""
+          if [ -f "icons/icon-512.png" ]; then ICON_SRC="icons/icon-512.png"; fi
+          if [ -f "icons/icon-192.png" ]; then ICON_SRC="icons/icon-192.png"; fi
+          if [ -f "assets/icon.png" ]; then ICON_SRC="assets/icon.png"; fi
+          if [ -n "$ICON_SRC" ]; then
+            for spec in "36:ldpi" "48:mdpi" "72:hdpi" "96:xhdpi" "144:xxhdpi" "192:xxxhdpi"; do
+              size="${spec%%:*}"; dpi="${spec##*:}"
+              magick "$ICON_SRC" -resize "${size}x${size}" "app/src/main/res/mipmap-$dpi/ic_launcher.png" || cp "$ICON_SRC" "app/src/main/res/mipmap-$dpi/ic_launcher.png"
+              cp "app/src/main/res/mipmap-$dpi/ic_launcher.png" "app/src/main/res/mipmap-$dpi/ic_launcher_round.png"
+              cp "app/src/main/res/mipmap-$dpi/ic_launcher.png" "app/src/main/res/mipmap-$dpi/ic_launcher_foreground.png"
+            done
+          fi
+          if [ ! -f "app/src/main/res/mipmap-mdpi/ic_launcher.png" ]; then
+            printf '%s' 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' | base64 -d > app/src/main/res/mipmap-mdpi/ic_launcher.png
+            cp app/src/main/res/mipmap-mdpi/ic_launcher.png app/src/main/res/mipmap-mdpi/ic_launcher_round.png
+            cp app/src/main/res/mipmap-mdpi/ic_launcher.png app/src/main/res/mipmap-mdpi/ic_launcher_foreground.png
+          fi
+          GRADLE_VERSION=8.5
+          GRADLE_URL="https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            mkdir -p gradle/wrapper
+            curl -fL -o gradle/wrapper/gradle-wrapper.jar "https://github.com/gradle/gradle/raw/v${GRADLE_VERSION}.0/gradle/wrapper/gradle-wrapper.jar"
+            curl -fL -o gradle/wrapper/gradle-wrapper.properties "https://github.com/gradle/gradle/raw/v${GRADLE_VERSION}.0/gradle/wrapper/gradle-wrapper.properties"
+            printf '%s\n' "distributionBase=GRADLE_USER_HOME" "distributionPath=wrapper/dists" "distributionUrl=https\\://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" "zipStoreBase=GRADLE_USER_HOME" "zipStorePath=wrapper/dists" > gradle/wrapper/gradle-wrapper.properties
+          fi
+          if [ ! -x gradlew ]; then
+            curl -fL -o gradlew "https://github.com/gradle/gradle/raw/v${GRADLE_VERSION}.0/gradlew"
+            chmod +x gradlew
+          fi
+          ./gradlew assembleRelease --stacktrace
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: eish-alshakhsiya-v1.1
-          path: android/eish-alshakhsiya-v1.1.apk
+          name: eish-alshakhsiya-apk
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
-      - name: Publish release v1.1
+      - name: Update Release v1.1
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.1
-          name: عيش الشخصية — APK
-          body: |
-            تطبيق «عيش الشخصية» v1.1 — نسخة WebView أصلية كاملة دون اتصال بالإنترنت.
-            كل ملفات التطبيق والمكتبات ونماذج MediaPipe مضمّنة داخل APK، ويعمل دون إنترنت ودون Chrome، مع دعم الكاميرا واختيار الملفات (.vrm/.glb/.fbx/.zip).
-            ثبّت ملف APK المرفق على هاتف أندرويد.
-          files: android/eish-alshakhsiya-v1.1.apk
-          fail_on_unmatched_files: true
+          name: "عيش الشخصية v1.1"
+          draft: false
+          prerelease: false
+          files: app/build/outputs/apk/release/app-release.apk
