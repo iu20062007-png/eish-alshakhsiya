@@ -9,7 +9,8 @@
    now reloads ONCE on controllerchange so a fresh build takes
    over on the next visit instead of the user being served the
    old cache («هذا قديم»). Cache bumped to v8 for this round. */
-const CACHE_NAME = 'eish-alshakhsiya-v8';
+/* Fix round 6: Cache bumped to v9. */
+const CACHE_NAME = 'eish-alshakhsiya-v9';
 
 const APP_SHELL = [
   './',
