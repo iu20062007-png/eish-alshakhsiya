@@ -74,6 +74,10 @@ jobs:
               id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
           }
           EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          android.enableJetifier=true
+          EOF
           cat > app/build.gradle <<'EOF'
           plugins {
               id 'com.android.application'
