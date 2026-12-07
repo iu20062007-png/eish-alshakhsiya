@@ -55,6 +55,11 @@ window.__MIRROR = {
   skelLog: [],      // fix-round-3 instrumentation: overlay alpha + point jitter per draw
   rawPose: [],      // fix-round-3 instrumentation: raw Kalidokit solves (fidelity metrics)
   fingerCoverage: null, calibration: null,
+  flipByBone: {},   // fix-round-4 instrumentation: flip rejections per bone
+  poseDiag: [],     // fix-round-4 instrumentation: per-pose-step gates/still/reject/vis
+  initLog: [],      // fix-round-4 (P0): timestamped init steps — no silent stall is invisible again
+  inferMaxW: 640,   // fix-round-4: current adaptive inference long-side cap
+  calibLog: [],     // fix-round-4 instrumentation: calibration state-machine events
 };
 window.addEventListener('error', (e) => window.__MIRROR.errors.push(String(e.message || e.error || e)));
 window.addEventListener('unhandledrejection', (e) => window.__MIRROR.errors.push('rejection: ' + String(e.reason)));
@@ -333,8 +338,8 @@ function finishLoad(rig, statusText) {
   scene.add(rig.root);
   currentRig = rig;
   // calibration offsets belong to the previous character's proportions
-  calib.offsets.clear(); calib.done = false; calib.active = false;
-  window.__MIRROR.calibration = { active: false, done: false, bones: 0 };
+  calib.offsets.clear(); calib.done = false; calib.active = false; calib.phase = 'idle';
+  calibPublish(); calibUiSync();
   rootHome = null; rootHomeAcc = null; rootSolvesSeen = 0;
   const cov = fingerCoverage(rig);
   window.__MIRROR.fingerCoverage = cov;
@@ -725,11 +730,11 @@ for (const [limb, bones] of Object.entries(LIMB_BONES)) for (const b of bones) L
 function applyPose(rig, rp, gates, reject = null) {
   if (!rp) return;
   writeSource = 'pose'; writePart = 'pose';
-  /* Calibration capture reads the RAW solve (before offsets). */
-  if (calib.active) {
+  /* Calibration capture reads the RAW solve (before offsets) and
+     only during the validated capture phase (round 4). */
+  if (calib.phase === 'capture') {
     calibAccum('hips', rp.Hips?.rotation); calibAccum('spine', rp.Spine); calibAccum('chest', rp.Chest);
     for (const [kName, bone] of POSE_BONE_MAP) calibAccum(bone, rp[kName]);
-    calib.poseSolves++;
   }
   if (gates.torso) {
     setTargetRotation(rig, 'hips', calRot('hips', rp.Hips?.rotation), 0.7, 0.08);
@@ -742,7 +747,14 @@ function applyPose(rig, rp, gates, reject = null) {
   }
   for (const [kName, bone] of POSE_BONE_MAP) {
     const limb = LIMB_OF_BONE[bone];
-    if (limb && !gates[limb]) continue;
+    if (limb) {
+      /* Round 4 split gates: upper/lower arm bones answer to the CORE
+         gate (shoulder+elbow visibility); the hand bone and the legs
+         answer to the full limb gate. */
+      const coreKey = limb + 'Core';
+      const useCore = /(UpperArm|LowerArm)$/.test(bone) && (coreKey in gates);
+      if (!(useCore ? gates[coreKey] : gates[limb])) continue;
+    }
     if (reject && reject.has(bone)) continue; // 180° flip solve — dropped, previous target kept
     setTargetRotation(rig, bone, calRot(bone, rp[kName]), 1, 0.055);
   }
@@ -755,8 +767,9 @@ const FINGER_GAIN = { Proximal: 1.3, Intermediate: 1.3, Distal: 1.15, Metacarpal
 function applyHands(rig, riggedHand, sidePrefix, rejectFingers = null) {
   if (!riggedHand) return;
   writeSource = 'hands'; writePart = sidePrefix === 'left' ? 'handL' : 'handR';
-  /* Calibration capture reads the RAW solve (before offsets/gains). */
-  if (calib.active) {
+  /* Calibration capture reads the RAW solve (before offsets/gains),
+     only during the validated capture phase (round 4). */
+  if (calib.phase === 'capture') {
     for (const key of Object.keys(riggedHand)) {
       calibAccum(key.charAt(0).toLowerCase() + key.slice(1), riggedHand[key]);
     }
@@ -880,72 +893,129 @@ const flipCanvas = document.createElement('canvas');
 const flipCtx = flipCanvas.getContext('2d', { willReadFrequently: false });
 let running = false, lastTs = 0;
 
-async function createLandmarkers(delegate) {
-  const vision = await FilesetResolver.forVisionTasks(MP_WASM);
-  const mk = async (Cls, url, extra) => Cls.createFromOptions(vision, {
-    baseOptions: { modelAssetPath: url, delegate },
-    runningMode: 'VIDEO', ...extra,
-  });
-  /* Round 2 (MOCAP-RESEARCH §2.1): explicit confidences. Detection stays
-     0.5, but PRESENCE/TRACKING drop to 0.4 — that pair decides how long an
-     already-found person is held onto, which is exactly where Baqer's
-     dropouts came from (defaults silently gave up at 0.5). */
-  /* Pose FULL first (§2.4): the lite model's visibility scores are the
-     least reliable of the three variants (Google mAP 45.0 vs 62.6) and
-     our limb gates run on those scores. Full at the 640px inference size
-     is the default candidate; lite remains the automatic fallback. */
-  let p = null;
-  try {
-    p = await mk(PoseLandmarker, MODEL_URLS.poseFull, {
-      numPoses: 1, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4,
-    });
-    window.__MIRROR.poseModel = 'full';
-  } catch (e) {
-    console.warn('pose FULL failed, falling back to lite:', e);
-    p = await mk(PoseLandmarker, MODEL_URLS.pose, {
-      numPoses: 1, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4,
-    });
-    window.__MIRROR.poseModel = 'lite';
-  }
-  const [f, h] = await Promise.all([
-    mk(FaceLandmarker, MODEL_URLS.face, {
-      numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true,
-      minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.4, minTrackingConfidence: 0.4,
-    }),
-    mk(HandLandmarker, MODEL_URLS.hand, {
-      numHands: 2, minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.4, minTrackingConfidence: 0.4,
-    }),
+/* ============================================================
+   ROUND 4 (P0) — INIT CAN NEVER HANG.
+   Baqer's round-3 build sat on «جارٍ التحضير…» forever on his phone:
+   MediaPipe's createFromOptions / forVisionTasks promises can simply
+   NEVER SETTLE on some WebView/GPU-driver combinations, and the old
+   init awaited them bare — no timeout anywhere — so one stuck model
+   stalled the whole app silently, with the start screen still showing
+   "preparing". Every step below is timeout-guarded; readiness is
+   gated on POSE ONLY; pose LITE is the first-load default again (it
+   starts fast and carried v1–v4); FULL is attempted afterwards as a
+   background upgrade that can never block or break the running lite;
+   face and hands attach in the background whenever they arrive. If
+   pose cannot be created on either delegate, initTracking THROWS and
+   the start screen shows a clear Arabic error with a retry button.
+   ============================================================ */
+const INIT_TMO = { wasm: 20000, pose: 15000, aux: 20000, full: 25000 };
+if (IS_TEST) {
+  const s = parseFloat(TEST.get('tmoScale') || '1');
+  if (s > 0 && s !== 1) for (const k of Object.keys(INIT_TMO)) INIT_TMO[k] = Math.max(200, Math.round(INIT_TMO[k] * s));
+}
+function initLog(step, t0, ok, info) {
+  const e = { step, ms: Math.round(performance.now() - t0), ok: !!ok };
+  if (info) e.info = String(info).slice(0, 160);
+  window.__MIRROR.initLog.push(e);
+}
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error('timeout:' + label + '>' + ms + 'ms')), ms)),
   ]);
-  return { p, f, h };
+}
+/* Round 2 (MOCAP-RESEARCH §2.1): explicit confidences — detection stays
+   0.5, presence/tracking 0.4 (that pair decides how long an already-
+   found person is held onto; the 0.5 defaults silently gave up). */
+const POSE_OPTS = { numPoses: 1, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.4, minTrackingConfidence: 0.4 };
+const FACE_OPTS = { numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true, minFaceDetectionConfidence: 0.5, minFacePresenceConfidence: 0.4, minTrackingConfidence: 0.4 };
+const HAND_OPTS = { numHands: 2, minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.4, minTrackingConfidence: 0.4 };
+const mkLandmarker = (vision, delegate, Cls, url, extra) => Cls.createFromOptions(vision, {
+  baseOptions: { modelAssetPath: url, delegate },
+  runningMode: 'VIDEO', ...extra,
+});
+
+/* Background: face + hands attach when they arrive (a failure leaves
+   that channel off — the step loop skips missing landmarkers), then
+   the FULL pose upgrade is attempted. Nothing here is awaited by the
+   startup path and nothing here can reject into it. */
+async function attachAuxLandmarkers(vision, delegate) {
+  const jobs = [
+    ['face', FaceLandmarker, MODEL_URLS.face, FACE_OPTS, (inst) => { faceLandmarker = inst; }],
+    ['hands', HandLandmarker, MODEL_URLS.hand, HAND_OPTS, (inst) => { handLandmarker = inst; }],
+  ];
+  /* Sequential, with one retry on the OTHER delegate: parallel
+     creates contend for the same weak CPU/GPU and can push each
+     other past the timeout (observed in the sandbox: both aux
+     creates timing out together), and a delegate-specific stall
+     should not cost a whole channel. A channel that still fails
+     stays off and is recorded in initLog ONLY — an expected
+     degradation is not an app error. */
+  for (const [name, Cls, url, opts, assign] of jobs) {
+    for (const dg of [delegate, delegate === 'GPU' ? 'CPU' : 'GPU']) {
+      const t0 = performance.now();
+      try {
+        assign(await withTimeout(mkLandmarker(vision, dg, Cls, url, opts), INIT_TMO.aux, name + '-' + dg));
+        initLog(name + '-' + dg, t0, true);
+        break;
+      } catch (e) { initLog(name + '-' + dg, t0, false, e); }
+    }
+  }
+  const t0 = performance.now();
+  try {
+    const full = await withTimeout(mkLandmarker(vision, delegate, PoseLandmarker, MODEL_URLS.poseFull, POSE_OPTS), INIT_TMO.full, 'pose-full-' + delegate);
+    poseLandmarker = full; // atomic swap between steps; lite steps in flight finish on the old instance
+    window.__MIRROR.poseModel = 'full';
+    initLog('pose-full-upgrade-' + delegate, t0, true);
+  } catch (e) {
+    initLog('pose-full-upgrade-' + delegate, t0, false, e); // lite keeps running — by design
+  }
 }
 
 async function initTracking() {
   let webgl2 = false;
   try { webgl2 = !!document.createElement('canvas').getContext('webgl2'); } catch (e) { /* no webgl2 */ }
   window.__MIRROR.delegateInfo = { requested: 'GPU', webgl2 };
-  try {
-    ({ p: poseLandmarker, f: faceLandmarker, h: handLandmarker } = await createLandmarkers('GPU'));
-    window.__MIRROR.delegate = 'GPU';
-  } catch (e) {
-    console.warn('GPU delegate failed, falling back to CPU:', e);
-    window.__MIRROR.delegateInfo.requested = 'CPU-fallback';
-    ({ p: poseLandmarker, f: faceLandmarker, h: handLandmarker } = await createLandmarkers('CPU'));
-    window.__MIRROR.delegate = 'CPU';
+  let lastErr = null;
+  for (const delegate of ['GPU', 'CPU']) {
+    let vision = null;
+    const tW = performance.now();
+    try {
+      vision = await withTimeout(FilesetResolver.forVisionTasks(MP_WASM), INIT_TMO.wasm, 'wasm-' + delegate);
+      initLog('wasm-' + delegate, tW, true);
+    } catch (e) { initLog('wasm-' + delegate, tW, false, e); lastErr = e; continue; }
+    const tP = performance.now();
+    try {
+      poseLandmarker = await withTimeout(mkLandmarker(vision, delegate, PoseLandmarker, MODEL_URLS.pose, POSE_OPTS), INIT_TMO.pose, 'pose-lite-' + delegate);
+      initLog('pose-lite-' + delegate, tP, true);
+    } catch (e) {
+      initLog('pose-lite-' + delegate, tP, false, e);
+      lastErr = e; poseLandmarker = null;
+      window.__MIRROR.delegateInfo.requested = 'CPU-fallback';
+      continue;
+    }
+    window.__MIRROR.delegate = delegate;
+    window.__MIRROR.poseModel = 'lite';
+    attachAuxLandmarkers(vision, delegate); // background — readiness is pose-only
+    return;
   }
+  throw lastErr || new Error('pose init failed on GPU and CPU');
 }
 
-/* Inference works on a copy whose LONG side is capped at 640px
-   (MOCAP-RESEARCH §1.1: XR Animator hard-codes 640x480-class mobile
-   inference; the landmark models internally resize to ~256px anyway, so
-   bigger frames only burn copy/upload time — a portrait 1080x1920 frame
-   now infers at 360x640 instead of 640x1138). The CAPTURE itself is
-   untouched (1080p60 as the phone delivers it) and the PiP preview shows
-   the original stream. */
-const INFER_MAX_W = 640;
+/* Inference works on a copy whose LONG side is capped (MOCAP-RESEARCH
+   §1.1: XR Animator hard-codes 640x480-class mobile inference; the
+   landmark models internally resize to ~256px anyway, so bigger frames
+   only burn copy/upload time). ROUND 4: the cap is ADAPTIVE — it starts
+   at 640 and steps down (512, then 448) while the measured step cost
+   stays high, and steps back up when headroom returns; the step loop
+   owns the adjustments. The PiP preview always shows the original
+   stream. */
+let inferMaxW = 640;
+const INFER_SIZES = [640, 512, 448];
 function drawFlippedFrame() {
   const w0 = sourceVideo.videoWidth, h0 = sourceVideo.videoHeight;
   if (!w0) return false;
-  const s = Math.min(1, INFER_MAX_W / Math.max(w0, h0));
+  const s = Math.min(1, inferMaxW / Math.max(w0, h0));
   const w = Math.max(2, Math.round(w0 * s)), h = Math.max(2, Math.round(h0 * s));
   if (flipCanvas.width !== w || flipCanvas.height !== h) { flipCanvas.width = w; flipCanvas.height = h; }
   flipCtx.save();
@@ -979,7 +1049,7 @@ const trackState = {
   lastPoseAt: 0, lastFaceAt: 0,
   limbSeenAt: { leftArm: 0, rightArm: 0, leftLeg: 0, rightLeg: 0 },
   limbRelaxed: { leftArm: true, rightArm: true, leftLeg: true, rightLeg: true },
-  gates: { torso: false, leftArm: false, rightArm: false, leftLeg: false, rightLeg: false },
+  gates: { torso: false, leftArm: false, rightArm: false, leftLeg: false, rightLeg: false, leftArmCore: false, rightArmCore: false },
   vis: { torso: 0, leftArm: 0, rightArm: 0, leftLeg: 0, rightLeg: 0 },
   raw: { jawOpen: 0, eyeBlinkLeft: 0, mouthSmile: 0, browInnerUp: 0 },
   faceNeutral: true, fullRest: true,
@@ -1075,18 +1145,41 @@ let writePart = 'pose';
    outright instead of filtering it, because filtering a flip walks the
    bone through the wrong path and reads as "random" motion. */
 const prevDirs = { pose: {}, handL: {}, handR: {} };
-function dirReject(store, key, a, b) {
+const flipStoreNames = new Map([[prevDirs.pose, 'pose'], [prevDirs.handL, 'handL'], [prevDirs.handR, 'handR']]);
+/* ROUND 4 — the flip trap is fixed. Round 2/3 stored ONLY accepted
+   directions: one noisy solve accepted with a bad direction (or one
+   genuine >101° swing) poisoned the reference, and every later VALID
+   solve kept failing the dot test against the stale reference — the
+   bone was rejected forever while the user held the pose (measured:
+   flip rejection fired on 27% of pose steps on the workout clip, all
+   six arm bones in lockstep). Now: a near-reversal is rejected ONCE
+   as a spike, but the SAME reversed direction on the next solve is a
+   real pose and becomes the new reference; and a reference older than
+   1.5s can no longer veto anything. Worst case is one dropped solve
+   per genuine reversal. */
+function dirReject(store, key, a, b, nowMs) {
   if (!a || !b) return false;
   const dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
   const len = Math.hypot(dx, dy, dz);
   if (len < 1e-6) return false;
   const cur = [dx / len, dy / len, dz / len];
-  const prev = store[key];
-  if (prev) {
-    const dot = prev[0] * cur[0] + prev[1] * cur[1] + prev[2] * cur[2];
-    if (dot < -0.2) { window.__MIRROR.flipRejections++; return true; }
+  const now = typeof nowMs === 'number' ? nowMs : performance.now();
+  const st = store[key];
+  if (st) {
+    if (now - st.t > 1500) { store[key] = { dir: cur, t: now, pend: null }; return false; }
+    const dot = st.dir[0] * cur[0] + st.dir[1] * cur[1] + st.dir[2] * cur[2];
+    if (dot >= -0.2) { store[key] = { dir: cur, t: now, pend: null }; return false; }
+    if (st.pend) {
+      const pd = st.pend[0] * cur[0] + st.pend[1] * cur[1] + st.pend[2] * cur[2];
+      if (pd > 0.7) { store[key] = { dir: cur, t: now, pend: null }; return false; } // sustained reversal = real
+    }
+    st.pend = cur;
+    window.__MIRROR.flipRejections++;
+    const bk = (flipStoreNames.get(store) || '?') + ':' + key;
+    window.__MIRROR.flipByBone[bk] = (window.__MIRROR.flipByBone[bk] || 0) + 1;
+    return true;
   }
-  store[key] = cur;
+  store[key] = { dir: cur, t: now, pend: null };
   return false;
 }
 const POSE_DIR_BONES = {
@@ -1097,23 +1190,55 @@ const POSE_DIR_BONES = {
 };
 
 /* ============================================================
-   ROUND 3 — T-POSE OFFSET CALIBRATION (MOCAP-RESEARCH §3.4)
+   T-POSE OFFSET CALIBRATION (research §3.4; state machine: round 4)
    Kalidokit solves against an assumed ideal T-pose. A real person's
    solved T-pose is NOT zero: shoulder width, camera tilt and stance
    leave a constant per-bone bias, and a constant bias is exactly what
    "the character moves like someone else" feels like. The community
-   pattern for Kalidokit apps (research §3.4): the user holds a T-pose
-   for ~2s, the solved eulers are averaged per bone, and that average
-   becomes a zero offset subtracted from every later solve (the euler
-   form of AIRI's rest-basis correction, R = target · rest⁻¹, with the
-   subtraction happening BEFORE the filter bank so holds/caps/filters
-   all see corrected values). Offsets clear when the character changes.
+   pattern: the user holds a T-pose, the solved eulers are averaged
+   per bone, and that average becomes a zero offset subtracted from
+   every later solve (before the filter bank, so holds/caps/filters
+   all see corrected values). Offsets clear when the character
+   changes.
+
+   ROUND 4 STATE MACHINE — round 3's version captured ANY solves for
+   ~2.2s the moment the button was pressed, including the user
+   reaching for the button, and its prompt was overwritten by the
+   badge updater within 400ms ("اشغله ينطفي"). Baqer pressed it
+   close-up with his arms down and the app happily "calibrated" that
+   garbage — poisoning every later solve AND the root-motion home.
+   Now: seek (live geometric validation with a specific Arabic reason
+   per failure; nothing is captured) -> 3-2-1 countdown (validation
+   must hold) -> capture (ONLY validated frames accumulate) -> done.
+   A failed or cancelled attempt NEVER touches existing offsets, and
+   offsets are applied only when a validated capture completed.
    ============================================================ */
 const calib = {
-  active: false, startedAt: 0, poseSolves: 0, done: false,
+  phase: 'idle', // idle | seek | countdown | capture | done | failed
+  active: false, startedAt: 0, cdStart: 0, captureStart: 0,
+  validSince: 0, lastFrameAt: 0, firstFrameAt: 0, lastValidAt: 0, captureValidMs: 0, captureFrames: 0, reason: '',
+  done: false,
   samples: new Map(), hipsImg: { cx: 0, cy: 0, spine: 0, n: 0 },
-  offsets: new Map(),
+  offsets: new Map(), lastDebugAt: 0,
 };
+function calibLog(event, info) {
+  const L = window.__MIRROR.calibLog;
+  L.push({ t: Math.round(performance.now()), event, phase: calib.phase, info: info || '' });
+  if (L.length > 200) L.splice(0, L.length - 200);
+}
+function calibPublish() {
+  window.__MIRROR.calibration = {
+    active: calib.active, done: calib.done, bones: calib.offsets.size,
+    phase: calib.phase, reason: calib.reason,
+  };
+}
+function calibUiSync() {
+  const btn = document.getElementById('btnCalib');
+  if (!btn) return;
+  if (calib.phase === 'seek' || calib.phase === 'countdown' || calib.phase === 'capture') btn.textContent = '⏳ جارٍ المعايرة… (إلغاء)';
+  else if (calib.done) btn.textContent = '🎯 المعايرة: مفعّلة ✓ (إلغاء)';
+  else btn.textContent = '🎯 معايرة';
+}
 function calibAccum(bone, rot) {
   if (!rot) return;
   let arr = calib.samples.get(bone);
@@ -1121,35 +1246,177 @@ function calibAccum(bone, rot) {
   arr.push([rot.x || 0, rot.y || 0, rot.z || 0]);
   if (arr.length > 90) arr.splice(0, arr.length - 90);
 }
+/* Geometric T-pose validation on the IMAGE landmarks (solver-
+   independent): upper body fully in frame, both arms horizontal and
+   opened to the sides. Every failure carries its specific reason.
+   The rp-only fallback serves the test harness's solve injections. */
+function validateCalibFrame(f) {
+  if (f.img && f.img.length >= 33) {
+    const img = f.img;
+    const vis = (i) => (img[i] && typeof img[i].visibility === 'number') ? img[i].visibility : 1;
+    if (Math.min(vis(11), vis(12), vis(23), vis(24)) < 0.5) {
+      return { ok: false, reason: 'ابتعد شوي — لازم يظهر جسمك من الكتفين للوركين بوضوح' };
+    }
+    const shY = (img[11].y + img[12].y) / 2;
+    const spine = (img[23].y + img[24].y) / 2 - shY;
+    if (!(spine > 0.10) || spine > 0.62 || img[23].y > 0.98 || img[24].y > 0.98 || shY < 0.03) {
+      return { ok: false, reason: 'ابتعد شوي — لازم يظهر نصّك العلوي كامل داخل الكادر' };
+    }
+    const tol = 0.38 * spine, outTol = 0.75 * spine;
+    const armCheck = (sh, el, wr, sideAr) => {
+      if (Math.abs(img[el].y - img[sh].y) > tol || Math.abs(img[wr].y - img[sh].y) > tol * 1.25) return sideAr + ' منخفضة — ارفعها أفقياً';
+      if (Math.abs(img[wr].x - img[sh].x) < outTol) return 'افتح ' + sideAr + ' على الجانب مثل حرف T';
+      return null;
+    };
+    let r = armCheck(11, 13, 15, 'ذراعك اليسرى'); if (r) return { ok: false, reason: r };
+    r = armCheck(12, 14, 16, 'ذراعك اليمنى'); if (r) return { ok: false, reason: r };
+    return { ok: true, reason: '' };
+  }
+  if (f.rp) {
+    const ua = [f.rp.LeftUpperArm, f.rp.RightUpperArm];
+    if (ua.some((u) => !u || Math.abs(u.x || 0) > 0.55 || Math.abs(u.z || 0) > 0.75)) {
+      return { ok: false, reason: 'ارفع ذراعيك أفقياً مثل حرف T' };
+    }
+    return { ok: true, reason: '' };
+  }
+  return { ok: false, reason: 'قرّب بوجهك وجسمك للكاميرا' };
+}
+/* One calibration-relevant frame (from the pose step, or a test
+   injection): record the verdict; capture time accumulates ONLY from
+   validated frames. Phase transitions live in calibTick (rAF). */
+function calibFrame(f) {
+  if (!calib.active) return;
+  const now = performance.now();
+  if (!calib.firstFrameAt) calib.firstFrameAt = now;
+  const verdict = validateCalibFrame(f);
+  calib.reason = verdict.reason;
+  if (verdict.ok) {
+    calib.lastValidAt = now;
+    if (!calib.validSince) calib.validSince = now;
+    if (calib.phase === 'capture' && calib.lastFrameAt) {
+      /* Two consecutive VALID frames are the app's only evidence the
+         pose was held between them — it cannot observe anything in
+         between — so a validated frame credits the full gap since
+         the previous one, capped at 1500ms against stalls. At phone
+         cadence (~100ms gaps) the cap never binds; a slow device at
+         2-3Hz can still complete a capture, and finalize also
+         requires >= 3 validated capture frames so no single lucky
+         pair can complete it. */
+      calib.captureValidMs += Math.min(1500, now - calib.lastFrameAt);
+      calib.captureFrames++;
+    }
+  } else calib.validSince = 0;
+  calib.lastFrameAt = now;
+  calibPublish();
+}
 function startCalibration() {
-  calib.active = true; calib.done = false;
-  calib.startedAt = performance.now(); calib.poseSolves = 0;
+  calib.phase = 'seek'; calib.active = true;
+  calib.startedAt = performance.now(); calib.firstFrameAt = 0; calib.lastValidAt = 0; calib.validSince = 0;
+  calib.captureValidMs = 0; calib.reason = ''; calib.lastFrameAt = 0;
   calib.samples.clear(); calib.hipsImg = { cx: 0, cy: 0, spine: 0, n: 0 };
-  window.__MIRROR.calibration = { active: true, done: false, bones: 0 };
-  setStatus('🎯 المعايرة: قف بوضعية T — افتح ذراعيك أفقياً واثبت…');
+  calibLog('start');
+  calibPublish(); calibUiSync();
+  setStatus('🎯 المعايرة: ارفع ذراعيك أفقياً مثل حرف T واثبت…');
+}
+function failCalibration(msg) {
+  calib.phase = calib.done ? 'done' : 'failed';
+  calib.active = false; calib.validSince = 0;
+  calibLog('fail', msg);
+  calibPublish(); calibUiSync();
+  setStatus('⚠️ ' + msg);
+}
+function cancelCalibration() {
+  calib.phase = calib.done ? 'done' : 'idle';
+  calib.active = false; calib.validSince = 0;
+  calibLog('cancel');
+  calibPublish(); calibUiSync();
+  setStatus('أُلغيت المعايرة');
 }
 function finalizeCalibration() {
   calib.active = false;
-  calib.offsets.clear();
-  /* MEDIAN per axis, not the mean: the window always contains the
-     transient of the user raising their arms INTO the T and the odd
-     bad solve — a mean lets those outliers bend every offset, a median
-     ignores them. */
+  /* MEDIAN per axis, not the mean: the capture window can still
+     contain the odd bad solve — a mean lets outliers bend every
+     offset, a median ignores them. Bones whose captured "bias" is
+     implausibly large for a T-pose (>0.9 rad on any axis) are
+     discarded rather than applied. */
   const med = (arr, ax) => { const v = arr.map((s) => s[ax]).sort((a, b) => a - b); return v[Math.floor(v.length / 2)]; };
+  const fresh = new Map();
   for (const [bone, arr] of calib.samples) {
-    if (arr.length >= 2) calib.offsets.set(bone, [med(arr, 0), med(arr, 1), med(arr, 2)]);
+    if (arr.length >= 2) {
+      const o = [med(arr, 0), med(arr, 1), med(arr, 2)];
+      if (Math.max(Math.abs(o[0]), Math.abs(o[1]), Math.abs(o[2])) <= 0.9) fresh.set(bone, o);
+    }
   }
+  const ok = fresh.size >= 6 && fresh.has('leftUpperArm') && fresh.has('rightUpperArm');
+  if (!ok) {
+    calibLog('finalize-reject', 'fresh=' + fresh.size + ' samples=' + [...calib.samples.entries()].map(([b, a]) => b + ':' + a.length).join(','));
+    failCalibration('المعايرة ما اكتملت — ما انلقطت وضعية T واضحة، جرّب مرة ثانية');
+    return;
+  }
+  calib.offsets = fresh;
   if (calib.hipsImg.n >= 2) {
-    rootHome = { cx: calib.hipsImg.cx / calib.hipsImg.n, cy: calib.hipsImg.cy / calib.hipsImg.n, spine: calib.hipsImg.spine / calib.hipsImg.n };
-    rootHomeAcc = null;
+    const sp = calib.hipsImg.spine / calib.hipsImg.n;
+    if (sp > 0.05 && sp < 0.6) { // a home stance measured off a sane framing only
+      rootHome = { cx: calib.hipsImg.cx / calib.hipsImg.n, cy: calib.hipsImg.cy / calib.hipsImg.n, spine: sp };
+      rootHomeAcc = null;
+    }
   }
-  calib.done = calib.offsets.size >= 6;
-  window.__MIRROR.calibration = { active: false, done: calib.done, bones: calib.offsets.size };
-  setStatus(calib.done ? '✔ تمت المعايرة — الشخصية مضبوطة على وقفتك' : '⚠️ المعايرة ما اكتملت — خلّيك بوضعية T وجرّب مرة ثانية');
+  calib.done = true; calib.phase = 'done';
+  calibLog('done', 'bones=' + fresh.size);
+  calibPublish(); calibUiSync();
+  setStatus('✔ تمت المعايرة — الشخصية مضبوطة على وقفتك');
 }
-/* Subtract the calibrated T-pose bias from a raw solve (wrapped). */
+/* Phase transitions + the guidance line. Runs every render frame;
+   while calibration is active it OWNS the status line (the badge
+   updater skips it) — round 3's prompt died because updateBadges
+   overwrote it 400ms after it appeared. */
+let _calibStatusShown = '';
+function calibTick(nowMs) {
+  if (!calib.active) return;
+  if (calib.phase === 'seek') {
+    if (calib.validSince && nowMs - calib.validSince >= 500) {
+      calib.phase = 'countdown'; calib.cdStart = nowMs; calibLog('countdown');
+    } else if (calib.firstFrameAt && nowMs - calib.firstFrameAt > 9000) {
+      /* The 9s seek budget runs from the first frame the attempt
+         actually SEES, not from the button press: a press that lands
+         while tracking is still warming up (or, in the sandbox, while
+         injections are still in flight) must not eat the user's time
+         to get into the pose. */
+      failCalibration('المعايرة اتلغت — ما شفنا وضعية T واضحة بوقتها. قرّب وارفع ذراعيك وجرّب مرة ثانية');
+      return;
+    } else if (!calib.firstFrameAt && nowMs - calib.startedAt > 20000) {
+      failCalibration('المعايرة اتلغت — التتبع ما وصّل إطارات، جرّب مرة ثانية');
+      return;
+    }
+  } else if (calib.phase === 'countdown') {
+    if (!calib.validSince) { calib.phase = 'seek'; calibLog('seek-again'); }
+    else if (nowMs - calib.cdStart >= 1500) {
+      calib.phase = 'capture'; calib.captureStart = nowMs; calib.captureValidMs = 0; calib.captureFrames = 0; calib.lastFrameAt = 0;
+      calib.samples.clear(); calib.hipsImg = { cx: 0, cy: 0, spine: 0, n: 0 };
+      calibLog('capture');
+    }
+  } else if (calib.phase === 'capture') {
+    if (calib.captureValidMs >= 1200 && calib.captureFrames >= 3) { finalizeCalibration(); return; }
+    if (nowMs - (calib.lastValidAt || calib.captureStart) > 8000) {
+      /* Timed from the last VALID frame, not from capture start:
+         the failure being caught is "the pose stopped being held",
+         and a slow frame source must not eat the capture window. */
+      failCalibration('المعايرة اتلغت — الوضعية ما ثبتت وقت الالتقاط، جرّب مرة ثانية');
+      return;
+    }
+  }
+  calibPublish();
+  let txt = '';
+  if (calib.phase === 'seek') txt = '🎯 المعايرة: ' + (calib.reason || 'ارفع ذراعيك أفقياً مثل حرف T واثبت…');
+  else if (calib.phase === 'countdown') txt = '🎯 المعايرة تبدأ بعد: ' + Math.max(1, 3 - Math.floor((nowMs - calib.cdStart) / 500)) + ' — اثبت!';
+  else if (calib.phase === 'capture') txt = '🎯 جارٍ الالتقاط… اثبت (' + Math.min(99, Math.round(calib.captureValidMs / 12)) + '٪)' + (calib.reason ? ' — ' + calib.reason : '');
+  if (txt && txt !== _calibStatusShown) { _calibStatusShown = txt; setStatus(txt); }
+}
+/* Subtract the calibrated T-pose bias from a raw solve (wrapped).
+   Round 4: offsets apply ONLY after a validated capture completed —
+   round 3 applied even a FAILED capture's partial offsets. */
 function calRot(bone, rot) {
-  if (!rot || !calib.offsets.size) return rot;
+  if (!rot || !calib.done || !calib.offsets.size) return rot;
   const o = calib.offsets.get(bone);
   if (!o) return rot;
   return { x: wrapPi((rot.x || 0) - o[0]), y: wrapPi((rot.y || 0) - o[1]), z: wrapPi((rot.z || 0) - o[2]) };
@@ -1176,14 +1443,22 @@ function hipMetrics(img) {
   const cx = (img[23].x + img[24].x) / 2, cy = (img[23].y + img[24].y) / 2;
   const sx = (img[11].x + img[12].x) / 2, sy = (img[11].y + img[12].y) / 2;
   const spine = Math.hypot(sx - cx, sy - cy);
-  if (!(spine > 0.03)) return null;
+  /* Spine bounds: below 0.03 the person is a speck; above 0.7 they
+     fill the frame (close-up) and hip positions are too hallucinated
+     to anchor root motion or a home stance (round 4). */
+  if (!(spine > 0.03) || spine > 0.7) return null;
   return { cx, cy, spine };
 }
-const ROOT_GAIN = { x: 0.85, y: 0.75, z: 1.4 };
+/* ROUND 4 gains/clamps: round 3's x ±0.8 / z up to +1.0 stage units
+   let ordinary stepping shove the character partly out of frame
+   (Baqer's recording). The offset from rest is now hard-bounded to a
+   frame-safe radius (<=0.35 sideways) and the gains are gentler. */
+const ROOT_GAIN = { x: 0.6, y: 0.65, z: 0.9 };
+let lastRootMoveAt = 0, lastRootEvalAt = 0;
 function updateRootMotion(rig, img, now) {
   const hm = hipMetrics(img);
   if (!hm) return;
-  if (calib.active) {
+  if (calib.phase === 'capture') {
     calib.hipsImg.cx += hm.cx; calib.hipsImg.cy += hm.cy; calib.hipsImg.spine += hm.spine; calib.hipsImg.n++;
   }
   const dispT = trackState.disp2d?.torso ?? 1;
@@ -1211,17 +1486,36 @@ function updateRootMotion(rig, img, now) {
   }
   const spineRatio = hm.spine / rootHome.spine;
   const moved = dispT >= 0.0035 || Math.abs(spineRatio - 1) >= 0.015;
-  if (!moved) return; // still (or frozen): hips target untouched — no drift
   const rest = rig.restPos.get('hips');
   if (!rest) return;
+  if (!moved) {
+    /* Neutral input: round 3 left the hips target wherever the last
+       motion put it — the character could stand displaced forever.
+       Round 4 eases the target back to centre once the input has been
+       neutral for >400ms, and resets the root filters when it arrives
+       so the next real step starts from zero instead of jumping back
+       to the stale offset. On a frozen frame the target IS rest (or
+       null), so this stays exactly motionless there. */
+    if (rig.hipsTargetPos && now - lastRootMoveAt > 400) {
+      const dtR = Math.min(0.25, Math.max(0.001, (now - (lastRootEvalAt || now)) / 1000));
+      lastRootEvalAt = now;
+      rig.hipsTargetPos.lerp(rest, 1 - Math.exp(-dtR / 0.5));
+      if (rig.hipsTargetPos.distanceTo(rest) < 0.005) {
+        rig.hipsTargetPos.copy(rest);
+        for (const ax of ['x', 'y', 'z']) rig.filters.get('rootPos:' + ax, 'root').reset();
+      }
+    }
+    return;
+  }
+  lastRootMoveAt = now; lastRootEvalAt = now;
   const t = now / 1000;
   const fx = rig.filters.get('rootPos:x', 'root'), fy = rig.filters.get('rootPos:y', 'root'), fz = rig.filters.get('rootPos:z', 'root');
   const dxB = (hm.cx - rootHome.cx) / hm.spine;   // sideways, in body units
   const dyB = (hm.cy - rootHome.cy) / hm.spine;   // down-positive in image space
   _v.set(
-    rest.x + THREE.MathUtils.clamp(fx.push(-dxB * ROOT_GAIN.x, t), -0.8, 0.8),
-    rest.y + THREE.MathUtils.clamp(fy.push(-dyB * ROOT_GAIN.y, t), -0.6, 0.25),
-    rest.z + THREE.MathUtils.clamp(fz.push((spineRatio - 1) * ROOT_GAIN.z, t), -0.7, 1.0)
+    rest.x + THREE.MathUtils.clamp(fx.push(-dxB * ROOT_GAIN.x, t), -0.35, 0.35),
+    rest.y + THREE.MathUtils.clamp(fy.push(-dyB * ROOT_GAIN.y, t), -0.45, 0.2),
+    rest.z + THREE.MathUtils.clamp(fz.push((spineRatio - 1) * ROOT_GAIN.z, t), -0.3, 0.4)
   );
   if (rig.hipsTargetPos) rig.hipsTargetPos.copy(_v); else rig.hipsTargetPos = _v.clone();
 }
@@ -1270,142 +1564,207 @@ function runPoseStep(now) {
   try {
     const res = poseLandmarker.detectForVideo(flipCanvas, now);
     if (res?.landmarks?.length && res?.worldLandmarks?.length) {
-      trackState.poseFound = true; trackState.lastPoseAt = now; trackState.fullRest = false;
-      markSeen('pose', now);
-      window.__MIRROR.counts.pose++;
-      const lm = res.landmarks[0];
-      trackState.lmPose = lm;
-      skelUpdate('pose', lm, now);
-      trackState.wristVis = {
-        left: typeof lm[15]?.visibility === 'number' ? lm[15].visibility : 0,
-        right: typeof lm[16]?.visibility === 'number' ? lm[16].visibility : 0,
-      };
-      const vis = (i) => (lm[i] && typeof lm[i].visibility === 'number') ? lm[i].visibility : 1;
-      const v = {
-        torso: Math.min(vis(11), vis(12), vis(23), vis(24)),
-        leftArm: Math.min(vis(11), vis(13), vis(15)),
-        rightArm: Math.min(vis(12), vis(14), vis(16)),
-        leftLeg: Math.min(vis(23), vis(25), vis(27)),
-        rightLeg: Math.min(vis(24), vis(26), vis(28)),
-      };
-      trackState.vis = v;
-      /* Hysteresis (research §2.3: per-landmark gate at 0.5 with the
-         parent->child cascade — the limb value here is the MINIMUM over
-         the limb's joints, which IS the cascade, and the leg minimum
-         includes the ankle, which is AIRI's ankle rule): a limb opens at
-         >= 0.5 visibility and closes below 0.4 — borderline limbs
-         (crossed arms sit right at ~0.5) must not flicker the gate
-         open/closed between solves. */
-      if (!trackState.gateOpen) trackState.gateOpen = { torso: false, leftArm: false, rightArm: false, leftLeg: false, rightLeg: false };
-      const go = trackState.gateOpen;
-      const hyst = (key, val, openAt, closeBelow) => { go[key] = go[key] ? val >= closeBelow : val >= openAt; return go[key]; };
-      const gates = {
-        torso: hyst('torso', v.torso, VIS_TORSO_MIN, 0.32),
-        leftArm: hyst('leftArm', v.leftArm, 0.5, 0.4), rightArm: hyst('rightArm', v.rightArm, 0.5, 0.4),
-        leftLeg: hyst('leftLeg', v.leftLeg, 0.5, 0.4), rightLeg: hyst('rightLeg', v.rightLeg, 0.5, 0.4),
-      };
-      trackState.gates = gates;
-      for (const limb of Object.keys(trackState.limbSeenAt)) {
-        if (gates[limb]) { trackState.limbSeenAt[limb] = now; trackState.limbRelaxed[limb] = false; }
-      }
-      /* POSITION-STILLNESS HOLD — the decisive guard for "the character
-         moves on its own": if a limb's JOINT POSITIONS (world landmarks,
-         metres) barely moved since the previous solve, the limb is
-         physically still, so any change in its solved ROTATION is solver
-         noise (the crossed-arms failure mode: positions stable, twist
-         unstable) and the limb's targets are NOT rewritten. The hold
-         releases the moment the joints actually move. Rate-independent:
-         it compares physical positions, not per-frame deltas. */
-      const world = res.worldLandmarks[0];
-      const prevW = trackState.prevWorld;
-      const still = { torso: false, leftArm: false, rightArm: false, leftLeg: false, rightLeg: false };
-      if (prevW && world && world.length >= 33 && prevW.length >= 33) {
-        const disp = (i) => Math.hypot(world[i].x - prevW[i].x, world[i].y - prevW[i].y, world[i].z - prevW[i].z);
-        const maxDisp = (idxs) => Math.max(...idxs.map(disp));
-        const d = {
-          torso: maxDisp([11, 12, 23, 24]),
-          leftArm: maxDisp([11, 13, 15]), rightArm: maxDisp([12, 14, 16]),
-          leftLeg: maxDisp([23, 25, 27]), rightLeg: maxDisp([24, 26, 28]),
-        };
-        trackState.stillDisp = Object.fromEntries(Object.entries(d).map(([k, val]) => [k, +val.toFixed(3)]));
-        const rawStill = {
-          torso: d.torso < 0.03,
-          leftArm: d.leftArm < 0.045, rightArm: d.rightArm < 0.045,
-          leftLeg: d.leftLeg < 0.045, rightLeg: d.rightLeg < 0.045,
-        };
-        /* The hold ENGAGES on the first still solve but RELEASES only
-           after 2 consecutive moving solves: single-solve estimator
-           flicker (measured up to 5.5cm on a frozen image) can no longer
-           punch a hole in the hold, while real movement — which persists
-           across solves — releases it with one solve of delay. */
-        if (!trackState.stillRun) trackState.stillRun = { torso: 0, leftArm: 0, rightArm: 0, leftLeg: 0, rightLeg: 0 };
-        if (!trackState.moveRun) trackState.moveRun = { torso: 0, leftArm: 0, rightArm: 0, leftLeg: 0, rightLeg: 0 };
-        for (const k of Object.keys(rawStill)) {
-          if (rawStill[k]) { trackState.stillRun[k]++; trackState.moveRun[k] = 0; }
-          else { trackState.moveRun[k]++; if (trackState.moveRun[k] >= (k === 'torso' ? 2 : 3)) trackState.stillRun[k] = 0; }
-          still[k] = trackState.stillRun[k] > 0;
-        }
-      }
-      if (world) trackState.prevWorld = world.map((p) => ({ x: p.x, y: p.y, z: p.z }));
-      /* 2D image-landmark displacement (normalised frame units) — the
-         model's primary output, far more stable than world landmarks. */
-      const img = res.landmarks[0];
-      const prevI = trackState.prevImg;
-      if (prevI && img && img.length >= 33 && prevI.length >= 33) {
-        const d2 = (i) => Math.hypot(img[i].x - prevI[i].x, img[i].y - prevI[i].y);
-        const m2 = (idxs) => Math.max(...idxs.map(d2));
-        trackState.disp2d = {
-          torso: +m2([11, 12, 23, 24]).toFixed(4),
-          leftArm: +m2([11, 13, 15]).toFixed(4), rightArm: +m2([12, 14, 16]).toFixed(4),
-          leftLeg: +m2([23, 25, 27]).toFixed(4), rightLeg: +m2([24, 26, 28]).toFixed(4),
-        };
-      }
-      if (img) trackState.prevImg = img.map((p) => ({ x: p.x, y: p.y }));
-      trackState.still = still;
-      const effGates = {};
-      for (const k of Object.keys(gates)) effGates[k] = gates[k] && !still[k];
-      const rig = currentRig;
-      if (rig) {
-        /* Flip rejection (research §3.2): directions from the world
-           landmarks; a near-reversed bone direction drops that bone's
-           write for this solve. */
-        const reject = new Set();
-        for (const [bone, [ia, ib]] of Object.entries(POSE_DIR_BONES)) {
-          if (dirReject(prevDirs.pose, bone, world[ia], world[ib])) reject.add(bone);
-        }
-        const rp = Kalidokit.Pose.solve(res.worldLandmarks[0], res.landmarks[0], {
-          runtime: 'mediapipe',
-          imageSize: { width: flipCanvas.width, height: flipCanvas.height },
-          enableLegs: true,
-        });
-        if (rp) {
-          applyPose(rig, rp, effGates, reject);
-          if (IS_TEST) {
-            const L = window.__MIRROR.rawPose;
-            L.push({ t: Math.round(now), lua: rp.LeftUpperArm, rua: rp.RightUpperArm, hipsPos: rp.Hips?.position || null });
-            if (L.length > 4000) L.splice(0, L.length - 4000);
-          }
-        }
-        /* Hands the hand-landmarker has lost but pose still sees: keep
-           their fingers posed from pose keypoints. The supervision
-           timestamp refreshes on EVERY such pose step (not only when
-           the fallback writes) so updateStaleness never relaxes a
-           supervised hand to rest — that relax/rewrite cycle was itself
-           a finger-oscillation source on borderline hands. */
-        for (const side of ['left', 'right']) {
-          const part = side === 'left' ? 'handL' : 'handR';
-          if (!partPresent(part, now) && gates[side + 'Arm']) {
-            trackState.handFallbackAt[side] = now;
-            applyPoseFingerFallback(rig, side, world);
-          }
-        }
-        /* Root motion (round 3): hips translation from THIS frame's
-           image landmarks — stepping, crouching, bending. */
-        if (gates.torso) updateRootMotion(rig, img, now);
-      }
+      processPoseFrame(res.landmarks[0], res.worldLandmarks[0], now);
     } else { trackState.poseFound = false; trackState.prevWorld = null; trackState.prevImg = null; }
   } catch (e) { /* transient inference errors are non-fatal */ }
   perfModel('pose', t0);
+}
+
+/* Everything that happens with ONE detected pose frame: presence,
+   visibility gates, position-stillness, flip rejection, the Kalidokit
+   solve and the rig writes. Extracted from runPoseStep in round 4 so
+   the test harness can drive the REAL pipeline with synthetic
+   landmark frames (__MIRROR.debugPoseFrame): the arm-dropout blockers
+   live in this path, and sandbox inference starvation made them
+   unmeasurable through real video clips. */
+function processPoseFrame(lm, world, now) {
+  trackState.poseFound = true; trackState.lastPoseAt = now; trackState.fullRest = false;
+  markSeen('pose', now);
+  window.__MIRROR.counts.pose++;
+  trackState.lmPose = lm;
+  skelUpdate('pose', lm, now);
+  trackState.wristVis = {
+    left: typeof lm[15]?.visibility === 'number' ? lm[15].visibility : 0,
+    right: typeof lm[16]?.visibility === 'number' ? lm[16].visibility : 0,
+  };
+  const vis = (i) => (lm[i] && typeof lm[i].visibility === 'number') ? lm[i].visibility : 1;
+  const v = {
+    torso: Math.min(vis(11), vis(12), vis(23), vis(24)),
+    leftArm: Math.min(vis(11), vis(13), vis(15)),
+    rightArm: Math.min(vis(12), vis(14), vis(16)),
+    leftLeg: Math.min(vis(23), vis(25), vis(27)),
+    rightLeg: Math.min(vis(24), vis(26), vis(28)),
+  };
+  trackState.vis = v;
+  /* Hysteresis (research §2.3: per-landmark gate at 0.5 with the
+     parent->child cascade — the limb value here is the MINIMUM over
+     the limb's joints, which IS the cascade, and the leg minimum
+     includes the ankle, which is AIRI's ankle rule): a limb opens at
+     >= 0.5 visibility and closes below 0.4 — borderline limbs
+     (crossed arms sit right at ~0.5) must not flicker the gate
+     open/closed between solves. */
+  if (!trackState.gateOpen) trackState.gateOpen = { torso: false, leftArm: false, rightArm: false, leftLeg: false, rightLeg: false, leftArmCore: false, rightArmCore: false };
+  const go = trackState.gateOpen;
+  const hyst = (key, val, openAt, closeBelow) => { go[key] = go[key] ? val >= closeBelow : val >= openAt; return go[key]; };
+  /* ROUND 4 — split arm gates. The old single arm gate took the MINIMUM
+     over shoulder+elbow+WRIST, and wrist visibility is the pose model's
+     least reliable score (open hands, motion blur, frame edges) — one
+     weak wrist score closed the whole arm while the PiP skeleton (which
+     draws raw landmarks) showed the arm perfectly, and staleness then
+     actively relaxed the arm to rest: Baqer's "arms turn off". Now the
+     upper/lower arm are driven by the CORE gate (shoulder+elbow only);
+     the wrist score gates only the hand bone. */
+  const gates = {
+    torso: hyst('torso', v.torso, VIS_TORSO_MIN, 0.32),
+    leftArm: hyst('leftArm', v.leftArm, 0.5, 0.4), rightArm: hyst('rightArm', v.rightArm, 0.5, 0.4),
+    leftArmCore: hyst('leftArmCore', Math.min(vis(11), vis(13)), 0.5, 0.4),
+    rightArmCore: hyst('rightArmCore', Math.min(vis(12), vis(14)), 0.5, 0.4),
+    leftLeg: hyst('leftLeg', v.leftLeg, 0.5, 0.4), rightLeg: hyst('rightLeg', v.rightLeg, 0.5, 0.4),
+  };
+  trackState.gates = gates;
+  for (const limb of Object.keys(trackState.limbSeenAt)) {
+    if (gates[limb]) { trackState.limbSeenAt[limb] = now; trackState.limbRelaxed[limb] = false; }
+  }
+  /* POSITION-STILLNESS HOLD — the decisive guard for "the character
+     moves on its own": if a limb's JOINT POSITIONS (world landmarks,
+     metres) barely moved since the previous solve, the limb is
+     physically still, so any change in its solved ROTATION is solver
+     noise (the crossed-arms failure mode: positions stable, twist
+     unstable) and the limb's targets are NOT rewritten. The hold
+     releases the moment the joints actually move. Rate-independent:
+     it compares physical positions, not per-frame deltas. */
+  const prevW = trackState.prevWorld;
+  const still = { torso: false, leftArm: false, rightArm: false, leftLeg: false, rightLeg: false };
+  if (prevW && world && world.length >= 33 && prevW.length >= 33) {
+    const disp = (i) => Math.hypot(world[i].x - prevW[i].x, world[i].y - prevW[i].y, world[i].z - prevW[i].z);
+    const maxDisp = (idxs) => Math.max(...idxs.map(disp));
+    const d = {
+      torso: maxDisp([11, 12, 23, 24]),
+      leftArm: maxDisp([11, 13, 15]), rightArm: maxDisp([12, 14, 16]),
+      leftLeg: maxDisp([23, 25, 27]), rightLeg: maxDisp([24, 26, 28]),
+    };
+    trackState.stillDisp = Object.fromEntries(Object.entries(d).map(([k, val]) => [k, +val.toFixed(3)]));
+    /* ROUND 4 — the stillness thresholds scale with the pose step's
+       real cadence. The fixed 0.045m per-solve threshold silently
+       breaks at HIGH cadence: a slow arm raise moves the elbow ~4cm
+       per solve at 10 solves/s, so every solve of a real raise read
+       as "still" and the hold never released (on the phone the pose
+       runs far faster than in the sandbox, so this bit there first).
+       The hand hold got this cadence scaling in round 2; pose gets it
+       now. Frozen-frame jitter (<=5.5cm spikes) stays under the scaled
+       threshold at any cadence because the scale is capped. */
+    const cad = Math.min(2.2, Math.max(1, (stepIntervalEMA.pose || 110) / 110));
+    const rawStill = {
+      torso: d.torso < 0.03 * cad,
+      leftArm: d.leftArm < 0.045 * cad, rightArm: d.rightArm < 0.045 * cad,
+      leftLeg: d.leftLeg < 0.045 * cad, rightLeg: d.rightLeg < 0.045 * cad,
+    };
+    /* The hold ENGAGES on the first still solve but RELEASES only
+       after consecutive moving solves: single-solve estimator flicker
+       (measured up to 5.5cm on a frozen image) can no longer punch a
+       hole in the hold, while real movement — which persists across
+       solves — releases it with one solve of delay. */
+    if (!trackState.stillRun) trackState.stillRun = { torso: 0, leftArm: 0, rightArm: 0, leftLeg: 0, rightLeg: 0 };
+    if (!trackState.moveRun) trackState.moveRun = { torso: 0, leftArm: 0, rightArm: 0, leftLeg: 0, rightLeg: 0 };
+    if (!trackState.stillRef) trackState.stillRef = {};
+    const LIMB_IDXS = { torso: [11, 12, 23, 24], leftArm: [11, 13, 15], rightArm: [12, 14, 16], leftLeg: [23, 25, 27], rightLeg: [24, 26, 28] };
+    for (const k of Object.keys(rawStill)) {
+      if (rawStill[k]) { trackState.stillRun[k]++; trackState.moveRun[k] = 0; }
+      else { trackState.moveRun[k]++; if (trackState.moveRun[k] >= ((k === 'leftLeg' || k === 'rightLeg') ? 3 : 2)) trackState.stillRun[k] = 0; }
+      still[k] = trackState.stillRun[k] > 0;
+      /* ROUND 4 — cumulative release: per-solve displacement can stay
+         under ANY threshold during a slow continuous motion, so while
+         a limb is held we also compare against the joint positions
+         captured when the hold engaged. Real motion accumulates
+         linearly and crosses 7cm quickly; estimator noise is anchored
+         to the image and does not accumulate. Crossing releases the
+         hold immediately, whatever the per-solve runs say. */
+      if (still[k]) {
+        const ref = trackState.stillRef[k];
+        if (!ref) {
+          trackState.stillRef[k] = LIMB_IDXS[k].map((i) => ({ x: world[i].x, y: world[i].y, z: world[i].z }));
+        } else {
+          let mx = 0;
+          LIMB_IDXS[k].forEach((wi, j) => { mx = Math.max(mx, Math.hypot(world[wi].x - ref[j].x, world[wi].y - ref[j].y, world[wi].z - ref[j].z)); });
+          if (mx > 0.07) { trackState.stillRun[k] = 0; still[k] = false; trackState.stillRef[k] = null; }
+        }
+      } else trackState.stillRef[k] = null;
+    }
+  }
+  if (world) trackState.prevWorld = world.map((p) => ({ x: p.x, y: p.y, z: p.z }));
+  /* 2D image-landmark displacement (normalised frame units) — the
+     model's primary output, far more stable than world landmarks. */
+  const img = lm;
+  const prevI = trackState.prevImg;
+  if (prevI && img && img.length >= 33 && prevI.length >= 33) {
+    const d2 = (i) => Math.hypot(img[i].x - prevI[i].x, img[i].y - prevI[i].y);
+    const m2 = (idxs) => Math.max(...idxs.map(d2));
+    trackState.disp2d = {
+      torso: +m2([11, 12, 23, 24]).toFixed(4),
+      leftArm: +m2([11, 13, 15]).toFixed(4), rightArm: +m2([12, 14, 16]).toFixed(4),
+      leftLeg: +m2([23, 25, 27]).toFixed(4), rightLeg: +m2([24, 26, 28]).toFixed(4),
+    };
+  }
+  if (img) trackState.prevImg = img.map((p) => ({ x: p.x, y: p.y }));
+  trackState.still = still;
+  const effGates = {};
+  for (const k of Object.keys(gates)) effGates[k] = gates[k] && !still[k.replace('Core', '')];
+  const rig = currentRig;
+  if (rig) {
+    /* Flip rejection (research §3.2): directions from the world
+       landmarks; a near-reversed bone direction drops that bone's
+       write for this solve. */
+    const reject = new Set();
+    for (const [bone, [ia, ib]] of Object.entries(POSE_DIR_BONES)) {
+      if (dirReject(prevDirs.pose, bone, world[ia], world[ib], now)) reject.add(bone);
+    }
+    const rp = Kalidokit.Pose.solve(world, lm, {
+      runtime: 'mediapipe',
+      imageSize: { width: flipCanvas.width, height: flipCanvas.height },
+      enableLegs: true,
+    });
+    if (rp) {
+      applyPose(rig, rp, effGates, reject);
+      /* Calibration validation sees the same frame (round 4). In
+         tests, once injections have fed this calibration attempt they
+         own it entirely — sandbox inference is so starved that the
+         real pipeline's frames arrive seconds apart and would keep
+         resetting the validity window with the frozen clip's pose.
+         Production has exactly one frame source; test-only guard. */
+      if (calib.active && !(IS_TEST && calib.lastDebugAt >= calib.startedAt && calib.lastDebugAt > 0)) {
+        calibFrame({ img, world, rp });
+      }
+      if (IS_TEST) {
+        const L = window.__MIRROR.rawPose;
+        L.push({ t: Math.round(now), lua: rp.LeftUpperArm, rua: rp.RightUpperArm, hipsPos: rp.Hips?.position || null });
+        if (L.length > 4000) L.splice(0, L.length - 4000);
+      }
+    }
+    /* Hands the hand-landmarker has lost but pose still sees: keep
+       their fingers posed from pose keypoints. The supervision
+       timestamp refreshes on EVERY such pose step (not only when
+       the fallback writes) so updateStaleness never relaxes a
+       supervised hand to rest — that relax/rewrite cycle was itself
+       a finger-oscillation source on borderline hands. */
+    for (const side of ['left', 'right']) {
+      const part = side === 'left' ? 'handL' : 'handR';
+      if (!partPresent(part, now) && (gates[side + 'Arm'] || gates[side + 'ArmCore'])) {
+        trackState.handFallbackAt[side] = now;
+        applyPoseFingerFallback(rig, side, world);
+      }
+    }
+    /* Root motion (round 3): hips translation from THIS frame's
+       image landmarks — stepping, crouching, bending. */
+    if (gates.torso) updateRootMotion(rig, img, now);
+    if (IS_TEST) {
+      const D = window.__MIRROR.poseDiag;
+      D.push({
+        t: Math.round(now), gates: { ...gates }, eff: { ...effGates }, still: { ...still },
+        reject: [...reject], vis: { ...v }, flip: window.__MIRROR.flipRejections,
+      });
+      if (D.length > 4000) D.splice(0, D.length - 4000);
+    }
+  }
 }
 
 function runFaceStep(now) {
@@ -1504,10 +1863,10 @@ function runHandStep(now) {
           let wristRejected = false;
           const rejectFingers = new Set();
           if (hw && hw.length >= 21) {
-            if (dirReject(prevDirs[part], 'wrist', hw[0], hw[9])) wristRejected = true;
+            if (dirReject(prevDirs[part], 'wrist', hw[0], hw[9], now)) wristRejected = true;
             const FDIR = { Thumb: [1, 2], Index: [5, 6], Middle: [9, 10], Ring: [13, 14], Little: [17, 18] };
             for (const [fname, [ia, ib]] of Object.entries(FDIR)) {
-              if (dirReject(prevDirs[part], fname, hw[ia], hw[ib])) rejectFingers.add(key + fname);
+              if (dirReject(prevDirs[part], fname, hw[ia], hw[ib], now)) rejectFingers.add(key + fname);
             }
           }
           /* Position-stillness hold for hands too: if this hand's joints
@@ -1571,8 +1930,10 @@ function updateStaleness(rig, nowMs) {
      deliberately does not rewrite seen limbs. */
   for (const limb of Object.keys(LIMB_BONES)) {
     /* A limb whose gate was open at the latest pose step is being tracked
-       (possibly position-held) — it must never relax. */
-    if (trackState.poseFound && trackState.gates[limb]) continue;
+       (possibly position-held) — it must never relax. Round 4: the CORE
+       gate counts too — an arm whose shoulder+elbow are tracked must
+       not be relaxed just because its wrist score is weak. */
+    if (trackState.poseFound && (trackState.gates[limb] || trackState.gates[limb + 'Core'])) continue;
     if (!trackState.limbRelaxed[limb] && trackState.limbSeenAt[limb] > 0
         && nowMs - trackState.limbSeenAt[limb] > staleMs('pose', 2000)) {
       restTargets(rig, LIMB_BONES[limb]);
@@ -1619,6 +1980,14 @@ function buildSample() {
     handsFound: (trackState.handFound.left ? 1 : 0) + (trackState.handFound.right ? 1 : 0),
     handSides: { ...trackState.handFound }, // verdict of the most recent hand run, per side
     handScores: trackState.handScores || null,
+    /* Round 4: world-landmark subset (shoulders/elbows/wrists) so the
+       harness can score the character's arms against the pose-implied
+       directions, plus per-model average step cost for the cycle-time
+       breakdown. */
+    wlm: trackState.prevWorld ? [11, 12, 13, 14, 15, 16].map((i) => trackState.prevWorld[i] ? [+trackState.prevWorld[i].x.toFixed(3), +trackState.prevWorld[i].y.toFixed(3), +trackState.prevWorld[i].z.toFixed(3)] : null) : null,
+    modelAvgMs: Object.fromEntries(Object.keys(window.__MIRROR.modelRuns).map((k) => [k, window.__MIRROR.modelRuns[k] ? +(window.__MIRROR.modelMs[k] / window.__MIRROR.modelRuns[k]).toFixed(1) : null])),
+    flipTotal: window.__MIRROR.flipRejections,
+    inferMaxW: window.__MIRROR.inferMaxW,
     gates: { ...trackState.gates },
     still: trackState.still ? { ...trackState.still } : null,
     stillDisp: trackState.stillDisp ? { ...trackState.stillDisp } : null,
@@ -1677,6 +2046,7 @@ const SCHEDULES = [
   ['pose', 'pose', 'face', 'pose', 'hands', 'pose'],    // loaded: pose 2/3, face/hands shed
 ];
 let schedLevel = 0, schedIdx = 0, stepCostEMA = 16, stepsSinceEval = 0;
+let nonPoseRun = 0; // round 4: consecutive non-pose steps (pose backstop)
 /* Round 3: while a hand is actually in play (detected recently, or a
    wrist clearly visible so a detection is imminent), hands get a much
    larger share of the step budget — finger liveness is bounded by
@@ -1874,19 +2244,43 @@ async function stepLoop() {
       if (!runStartedAt) runStartedAt = nowMs;
       window.__MIRROR.runSeconds = (nowMs - runStartedAt) / 1000;
       if (drawFlippedFrame()) {
-        const model = nextModel();
+        let model = nextModel();
+        /* A landmarker that is still attaching (or failed its init
+           timeout) never consumes a tick — pose takes it instead. */
+        if (model === 'face' && !faceLandmarker) model = 'pose';
+        if (model === 'hands' && !handLandmarker) model = 'pose';
+        /* Pose backstop (round 4): the patterns already guarantee
+           pose every other tick; this only fires if substitutions
+           ever stack 3 non-pose steps in a row. (The first version
+           used a 150ms wall-clock debt — under sandbox inference,
+           where EVERY step takes seconds, that stole nearly every
+           face turn and the head stopped being driven; a step-count
+           backstop protects the same invariant without a clock.) */
+        if (model !== 'pose' && nonPoseRun >= 3) model = 'pose';
         const stepT0 = performance.now();
         const ts = Math.max(performance.now(), lastTs + 1);
         lastTs = ts;
         if (model === 'pose') runPoseStep(ts);
         else if (model === 'face') runFaceStep(ts);
         else runHandStep(ts);
+        nonPoseRun = model === 'pose' ? 0 : nonPoseRun + 1;
         const stepMs = performance.now() - stepT0;
         stepCostEMA = stepCostEMA * 0.95 + stepMs * 0.05;
         if (++stepsSinceEval >= 24) { // faster level evaluation than round 1's 90 steps
           stepsSinceEval = 0;
-          if (stepCostEMA > 26 && schedLevel < 2) schedLevel++;
-          else if (stepCostEMA < 13 && schedLevel > 0) schedLevel--;
+          if (stepCostEMA > 30) {
+            /* Shed the inference size first (cheaper frames help every
+               model), then the schedule level (round 4). */
+            const idx = INFER_SIZES.indexOf(inferMaxW);
+            if (idx >= 0 && idx < INFER_SIZES.length - 1) { inferMaxW = INFER_SIZES[idx + 1]; window.__MIRROR.inferMaxW = inferMaxW; }
+            else if (schedLevel < 2) schedLevel++;
+          } else if (stepCostEMA < 13) {
+            if (schedLevel > 0) schedLevel--;
+            else {
+              const idx = INFER_SIZES.indexOf(inferMaxW);
+              if (idx > 0) { inferMaxW = INFER_SIZES[idx - 1]; window.__MIRROR.inferMaxW = inferMaxW; }
+            }
+          }
         }
         inferTimes.push(performance.now());
         while (inferTimes.length && inferTimes[0] < performance.now() - 1500) inferTimes.shift();
@@ -1914,7 +2308,9 @@ function updateBadges() {
   setBadge(badgeHandL, handLOn ? 'اليد اليسرى: تُتتبَّع ✔' : 'اليد اليسرى: غير ظاهرة', handLOn);
   const dlg = window.__MIRROR.delegate ? ` · ${window.__MIRROR.delegate}` : '';
   setBadge(badgeFps, `عرض ${rateOf(renderTimes, nowMs)} · تتبع ${rateOf(inferTimes, nowMs)} إطار/ث${dlg}`, null);
-  setStatus((bodyOn || faceOn) ? 'الشخصية تقلّدك الآن 🪞' : 'الكاميرا شغّالة — قرّب بوجهك وجسمك للكاميرا');
+  /* While calibration is active it owns the status line (round 4) —
+     round 3's prompt was overwritten by this very line within 400ms. */
+  if (!calib.active) setStatus((bodyOn || faceOn) ? 'الشخصية تقلّدك الآن 🪞' : 'الكاميرا شغّالة — قرّب بوجهك وجسمك للكاميرا');
 }
 
 function tick() {
@@ -1922,11 +2318,9 @@ function tick() {
   const dt = Math.min(clock.getDelta(), 0.05);
   const rig = currentRig;
   const nowMs = performance.now();
-  /* Calibration completes after ~2.2s of held T-pose with at least 3
-     pose solves averaged (30s hard cap so the UI can never hang). */
-  if (calib.active && nowMs - calib.startedAt > 2200 && (calib.poseSolves >= 3 || nowMs - calib.startedAt > 30000)) {
-    finalizeCalibration();
-  }
+  /* Calibration phase machine (round 4): seek -> countdown -> capture,
+     driven by validated frames; see calibTick. */
+  calibTick(nowMs);
   window.__MIRROR.renderFrames++;
   renderTimes.push(nowMs);
   while (renderTimes.length && renderTimes[0] < nowMs - 1500) renderTimes.shift();
@@ -1967,10 +2361,12 @@ async function startWithCamera() {
   setProgress('جارٍ تحميل نماذج التتبع (مرة واحدة)…');
   await initTracking();
   setProgress('جارٍ فتح الكاميرا…');
-  /* Ask for what the phone camera actually offers first (Baqer's POCO
-     shoots 1080p60 — do NOT cap him at 720p/30), then fall back down. */
+  /* Round 4: request 720p60, not 1080p. The inference canvas is
+     capped at <=640px on the long side anyway, so 1080p frames only
+     cost capture/upload/scale time on a mid-range phone — the
+     tracking rate is worth more than pixels nobody infers from. The
+     PiP preview still looks sharp at 720p. */
   const attempts = [
-    { video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 }, facingMode: 'user' }, audio: false },
     { video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 }, facingMode: 'user' }, audio: false },
     { video: { facingMode: 'user' }, audio: false },
   ];
@@ -2019,11 +2415,18 @@ function beginRunning() {
 
 $('btnStart').addEventListener('click', async () => {
   $('btnStart').disabled = true;
+  $('btnStart').textContent = 'ابدأ';
   try { await startWithCamera(); }
   catch (e) {
     console.error(e);
     window.__MIRROR.errors.push('start: ' + String(e));
-    setProgress('⚠️ ما قدرنا نفتح الكاميرا أو نحمّل النماذج.\nتأكد من إذن الكاميرا ومن اتصال الإنترنت (أول مرة فقط).');
+    /* Round 4 (P0): a failed start is a CLEAR error with a retry —
+       never the old silent «جارٍ التحضير…» forever. */
+    const timedOut = String(e).includes('timeout:');
+    setProgress(timedOut
+      ? '⚠️ نماذج التتبع ما ردّت بوقتها — الاتصال بطيء أو النموذج علّق.\nاضغط «إعادة المحاولة» وجرّب مرة ثانية.'
+      : '⚠️ ما قدرنا نفتح الكاميرا أو نحمّل النماذج.\nتأكد من إذن الكاميرا ومن اتصال الإنترنت (أول مرة فقط).');
+    $('btnStart').textContent = 'إعادة المحاولة';
     $('btnStart').disabled = false;
   }
 });
@@ -2040,13 +2443,158 @@ async function pickCharacter(file) {
 fileInput.addEventListener('change', () => { if (fileInput.files[0]) pickCharacter(fileInput.files[0]); fileInput.value = ''; });
 $('btnLoadChar').addEventListener('click', () => fileInput.click());
 $('btnLoadChar2').addEventListener('click', () => fileInput.click());
+
+/* ============================================================
+   STAGE 2 — «تحويل صورة» picture -> 3D conversion
+   The app NEVER holds the Hugging Face token (the site is
+   public): it talks to a tiny Cloudflare Worker proxy that
+   keeps the token as a secret and drives the free
+   Hunyuan3D-2.1 Space. Worker code + deploy steps live in
+   stage2/worker/ (convert-worker.js / README.md).
+   After the worker is deployed, set its URL here (or pass
+   ?convertApi=<url> — used by tests and pre-deploy checks).
+   ============================================================ */
+const CONVERT_API_BASE = (TEST.get('convertApi') || '').replace(/\/+$/, '');
+const convPanel = $('convertOverlay'), convProgressEl = $('convertProgress');
+const convPreview = $('convertPreview'), btnDoConvert = $('btnDoConvert');
+const imageInput = $('fileImage');
+const convert = {
+  state: 'idle', // idle | picked | uploading | processing | downloading | loading | done | error
+  error: null, job: null, file: null, busy: false,
+};
+window.__MIRROR.convert = convert;
+
+function setConvertProgress(t, isErr) {
+  convProgressEl.textContent = t;
+  convProgressEl.className = isErr ? 'err' : '';
+}
+function setConvertState(s) {
+  convert.state = s;
+  btnDoConvert.disabled = convert.busy || !convert.file;
+}
+function openConvertPanel() { convPanel.classList.remove('hidden'); }
+function closeConvertPanel() { convPanel.classList.add('hidden'); }
+convert.openPanel = openConvertPanel;
+convert.closePanel = closeConvertPanel;
+
+function convertFail(msg) {
+  convert.busy = false;
+  convert.error = msg;
+  setConvertState('error');
+  setConvertProgress(msg, true);
+  setStatus(msg);
+}
+
+async function runConversion() {
+  if (convert.busy || !convert.file) return;
+  if (!CONVERT_API_BASE) {
+    convertFail('⚠️ خدمة التحويل ما مفعّلة بعد — تنفعّل قريباً، جرّب لاحقاً');
+    return;
+  }
+  convert.busy = true; convert.error = null;
+  try {
+    setConvertState('uploading');
+    setConvertProgress('جارٍ إرسال الصورة لخدمة التحويل…');
+    const form = new FormData();
+    form.append('image', convert.file, convert.file.name || 'image.png');
+    const upRes = await fetch(CONVERT_API_BASE + '/convert', { method: 'POST', body: form });
+    const upJson = await upRes.json().catch(() => null);
+    if (!upRes.ok || !upJson || !upJson.job) {
+      throw new Error((upJson && upJson.error) || ('HTTP ' + upRes.status));
+    }
+    convert.job = upJson.job;
+
+    setConvertState('processing');
+    const t0 = Date.now();
+    const MAX_WAIT_MS = 12 * 60 * 1000;
+    for (;;) {
+      const mins = Math.floor((Date.now() - t0) / 60000);
+      setConvertProgress('جارٍ توليد المجسّم على المعالج المشترك…' + (mins ? `\nصار ${mins} دقيقة — التحويل ياخذ دقائق، لا تسكّر الصفحة` : '\nالتحويل ياخذ دقائق — لا تسكّر الصفحة'));
+      await new Promise((r) => setTimeout(r, 5000));
+      const stRes = await fetch(CONVERT_API_BASE + '/convert/status?job=' + encodeURIComponent(convert.job));
+      const st = await stRes.json().catch(() => null);
+      if (!st) throw new Error('status unreadable');
+      if (st.state === 'complete') break;
+      if (st.state === 'error') {
+        if (st.quota) throw new Error('QUOTA');
+        throw new Error(st.error || 'space error');
+      }
+      if (Date.now() - t0 > MAX_WAIT_MS) throw new Error('TIMEOUT');
+    }
+
+    setConvertState('downloading');
+    setConvertProgress('تم التوليد! جارٍ تنزيل المجسّم…');
+    const fileRes = await fetch(CONVERT_API_BASE + '/convert/file?job=' + encodeURIComponent(convert.job));
+    if (!fileRes.ok) throw new Error('file HTTP ' + fileRes.status);
+    const blob = await fileRes.blob();
+    if (!blob.size) throw new Error('empty model file');
+
+    setConvertState('loading');
+    setConvertProgress('جارٍ تركيب المجسّم على المسرح…');
+    const modelFile = new File([blob], 'converted-character.glb', { type: 'model/gltf-binary' });
+    const rig = await loadCharacterFile(modelFile);
+    convert.busy = false;
+    if (!rig) { // loadCharacterFile already explained itself on the status line
+      convertFail('⚠️ المجسّم نزل بس ما تركّب — جرّب صورة ثانية أوضح');
+      return;
+    }
+    setConvertState('done');
+    setConvertProgress('تم! الشخصية الجديدة على المسرح 🎉');
+    setStatus('تم تحويل الصورة — الشخصية الجديدة جاهزة 🎉');
+    setTimeout(closeConvertPanel, 1200);
+  } catch (e) {
+    console.warn('conversion failed:', e);
+    if (e && e.message === 'QUOTA') convertFail('⚠️ انتهت حصّة التحويل المجانية لليوم — جرّب باجر');
+    else if (e && e.message === 'TIMEOUT') convertFail('⚠️ التحويل أخذ وقت أطول من اللازم — ازدحام على المعالج، جرّب مرة ثانية');
+    else convertFail('⚠️ ما نجح التحويل — تحقق من اتصال الإنترنت وجرّب مرة ثانية');
+  }
+}
+convert.run = runConversion;
+
+$('btnPickImage').addEventListener('click', () => imageInput.click());
+imageInput.addEventListener('change', () => {
+  const f = imageInput.files[0];
+  imageInput.value = '';
+  if (!f) return;
+  if (!/^image\//.test(f.type) && !/\.(png|jpe?g|webp|bmp)$/i.test(f.name || '')) {
+    convertFail('⚠️ هالملف مو صورة — اختر صورة (PNG أو JPG)');
+    return;
+  }
+  if (f.size > 15 * 1024 * 1024) {
+    convertFail('⚠️ الصورة أكبر من ١٥ ميغا — اختر صورة أصغر');
+    return;
+  }
+  convert.file = f; convert.error = null;
+  convPreview.src = URL.createObjectURL(f);
+  convPreview.hidden = false;
+  setConvertState('picked');
+  setConvertProgress('الصورة جاهزة — اضغط «حوّلها إلى 3D»');
+});
+btnDoConvert.addEventListener('click', runConversion);
+$('btnConvert').addEventListener('click', openConvertPanel);
+$('btnConvert2').addEventListener('click', openConvertPanel);
+$('btnConvertClose').addEventListener('click', closeConvertPanel);
 $('btnTogglePip').addEventListener('click', () => { pipWrap.hidden = !pipWrap.hidden; });
 $('btnSkel').addEventListener('click', () => {
   skelOn = !skelOn;
   window.__MIRROR.skelOn = skelOn;
   $('btnSkel').textContent = skelOn ? '🦴 الهيكل: يعمل' : '🦴 الهيكل: مطفي';
 });
-$('btnCalib').addEventListener('click', () => startCalibration());
+$('btnCalib').addEventListener('click', () => {
+  /* Round 4: the button is a small state machine of its own — press
+     during a run cancels it; press while a calibration is active
+     RESETS it (visible «إلغاء المعايرة»); otherwise it starts. */
+  if (calib.phase === 'seek' || calib.phase === 'countdown' || calib.phase === 'capture') { cancelCalibration(); return; }
+  if (calib.done) {
+    calib.offsets.clear(); calib.done = false; calib.phase = 'idle';
+    rootHome = null; rootHomeAcc = null; rootSolvesSeen = 0;
+    calibLog('reset');
+    calibPublish(); calibUiSync();
+    setStatus('تم إلغاء المعايرة — رجعنا للضبط الافتراضي');
+    return;
+  }
+  startCalibration();
+});
 pipWrap.addEventListener('click', () => { pipWrap.classList.toggle('big'); });
 $('btnResetPose').addEventListener('click', () => {
   if (!currentRig) return;
@@ -2074,7 +2622,33 @@ if (IS_TEST) {
      pipeline's stillness gates keep it from fighting back on the
      frozen clip these tests run against. */
   const ALL_GATES = { torso: true, leftArm: true, rightArm: true, leftLeg: true, rightLeg: true };
-  window.__MIRROR.debugPose = (rp) => { if (currentRig && rp) applyPose(currentRig, rp, ALL_GATES, null); };
+  window.__MIRROR.debugPose = (rp) => {
+    if (currentRig && rp) applyPose(currentRig, rp, ALL_GATES, null);
+    if (rp && calib.active) { calib.lastDebugAt = performance.now(); calibFrame({ rp }); }
+  };
+  /* Fix-round-4: drive the REAL pose pipeline (gates / stillness /
+     flip rejection / solve / writes) with synthetic landmark frames.
+     Timestamps are synthetic too — the caller supplies a millisecond
+     clock so cadence-dependent logic (stillness thresholds, presence)
+     can be exercised at phone-like rates regardless of how starved
+     sandbox inference is. */
+  window.__MIRROR.debugPoseFrame = (imgLm, worldLm, tMs) => {
+    if (!imgLm || !worldLm) return false;
+    processPoseFrame(imgLm, worldLm, typeof tMs === 'number' ? tMs : performance.now());
+    return true;
+  };
+  window.__MIRROR.resetCalibration = () => {
+    calib.offsets.clear(); calib.done = false; calib.active = false; calib.phase = 'idle';
+    rootHome = null; rootHomeAcc = null; rootSolvesSeen = 0;
+    calibPublish(); calibUiSync();
+  };
+  /* Fix-round-4: feed a synthetic landmark frame through the REAL
+     calibration validator/state machine and get its verdict back. */
+  window.__MIRROR.debugCalibFrame = (imgLm) => {
+    const verdict = validateCalibFrame({ img: imgLm });
+    if (calib.active && imgLm) { calib.lastDebugAt = performance.now(); calibFrame({ img: imgLm }); }
+    return verdict;
+  };
   window.__MIRROR.startCalibration = startCalibration;
   window.__MIRROR.debugHands = (rh, side) => { if (currentRig && rh) applyHands(currentRig, rh, side, null); };
   window.__MIRROR.getTarget = (bone) => {
@@ -2091,7 +2665,10 @@ if (IS_TEST) {
 
 /* boot: default character + render loop; test mode auto-starts */
 (async () => {
-  try { await loadCharacter(DEFAULT_CHARACTER, 'alicia'); }
+  /* The default character is also timeout-guarded (round 4, P0): a
+     stalled fetch must never keep the render/step loops — or the
+     start button — from coming up. */
+  try { await withTimeout(loadCharacter(DEFAULT_CHARACTER, 'alicia'), 12000, 'character'); }
   catch (e) { console.error('default character failed', e); window.__MIRROR.errors.push('char: ' + String(e)); }
   tick();
   stepLoop();
