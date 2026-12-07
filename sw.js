@@ -4,7 +4,12 @@
    MediaPipe, Kalidokit CDNs and Google model files) are never intercepted
    or cached — they pass straight to the network exactly as before. */
 
-const CACHE_NAME = 'eish-alshakhsiya-v7';
+/* Fix round 5: skipWaiting (install) + clients.claim (activate)
+   were already here; the missing half was page-side — index.html
+   now reloads ONCE on controllerchange so a fresh build takes
+   over on the next visit instead of the user being served the
+   old cache («هذا قديم»). Cache bumped to v8 for this round. */
+const CACHE_NAME = 'eish-alshakhsiya-v8';
 
 const APP_SHELL = [
   './',
