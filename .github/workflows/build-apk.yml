@@ -38,7 +38,7 @@ jobs:
           cp sw.js www/ 2>/dev/null || true
           # APK shell-rebuild: bundle the app into ONE classic script.
           cd bundle && npm ci && npm run build
-          cd..
+          cd ..
           cp bundle/dist/app.bundle.js www/js/app.bundle.js
           # The APK entry page is the classic-script page, not index.html.
           cp index-apk.html www/index.html
