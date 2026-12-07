@@ -1,5 +1,6 @@
 name: Build Android APK (WebView)
 
+
 on:
   workflow_dispatch:
 
@@ -159,6 +160,8 @@ jobs:
               <uses-permission android:name="android.permission.CAMERA" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
               <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
               <uses-feature android:name="android.hardware.camera" android:required="false" />
               <uses-feature android:name="android.hardware.microphone" android:required="false" />
               <application android:allowBackup="true" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:label="عيش الشخصية" android:supportsRtl="true" android:theme="@style/Theme.EishAlshakhsiya">
@@ -276,16 +279,17 @@ jobs:
                       override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
                           fileChooserCallback?.onReceiveValue(null)
                           fileChooserCallback = callback
-                          val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                          val acceptTypes = params.acceptTypes
+val intent = Intent(Intent.ACTION_GET_CONTENT)
                           intent.addCategory(Intent.CATEGORY_OPENABLE)
-                          intent.type = "*/*"
-                          intent.putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("model/gltf-binary", "model/vnd.gltf+json", "application/octet-stream", "application/zip", "application/x-zip-compressed"))
-                          intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+                          intent.type = acceptTypes?.firstOrNull()?.takeIf { it.isNotEmpty() } ?: "*/*"
+                          if (acceptTypes != null && acceptTypes.size > 1) intent.putExtra(Intent.EXTRA_MIME_TYPES, acceptTypes)
+                          intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE)
                           filePickerLauncher.launch(Intent.createChooser(intent, "تحميل شخصية"))
                           return true
                       }
                   }
-                  val needed = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)
+                  val needed = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO) + if (android.os.Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_IMAGES) else emptyArray<String>()
                   val missing = needed.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
                   if (missing.isEmpty()) { loadSite() } else { permissionLauncher.launch(missing.toTypedArray()) }
               }
