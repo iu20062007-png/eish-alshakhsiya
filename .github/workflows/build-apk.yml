@@ -284,13 +284,13 @@ jobs:
               <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
           </adaptive-icon>
           EOF
+          mkdir -p app/src/main/res/values
           cat > app/src/main/res/values/colors.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <resources>
               <color name="ic_launcher_background">#0B1220</color>
           </resources>
           EOF
-          mkdir -p app/src/main/res/values
           ICON_SRC=""
           if [ -f "icons/icon-512.png" ]; then ICON_SRC="icons/icon-512.png"; fi
           if [ -f "icons/icon-192.png" ]; then ICON_SRC="icons/icon-192.png"; fi
