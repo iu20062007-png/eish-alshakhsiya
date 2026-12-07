@@ -4,7 +4,7 @@
    MediaPipe, Kalidokit CDNs and Google model files) are never intercepted
    or cached — they pass straight to the network exactly as before. */
 
-const CACHE_NAME = 'eish-alshakhsiya-v5';
+const CACHE_NAME = 'eish-alshakhsiya-v7';
 
 const APP_SHELL = [
   './',
