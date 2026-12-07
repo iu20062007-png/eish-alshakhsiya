@@ -53,7 +53,7 @@ body {
 #controls {
   position: fixed; right: 0; left: 0; bottom: 0; z-index: 10;
   padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
-  display: flex; gap: 8px; justify-content: center;
+  display: flex; gap: 8px; justify-content: center; flex-wrap: wrap;
   background: linear-gradient(to top, rgba(5,8,14,.9), rgba(5,8,14,0));
 }
 .ctlBtn {
@@ -84,6 +84,55 @@ body {
 }
 #btnStart:disabled { opacity: .55; }
 #loadProgress { font-size: 13px; color: #9fd8b4; margin-top: 12px; min-height: 20px; white-space: pre-line; }
+
+/* ---------- startup diagnostics (fix round 5) ---------- */
+#diagPanel {
+  margin: 14px auto 0; max-width: 340px; text-align: right;
+  background: rgba(255,255,255,.05); border: 1px solid rgba(255,255,255,.13);
+  border-radius: 12px; padding: 10px 14px;
+}
+#diagPanel[hidden] { display: none; }
+.diagTitle { font-size: 12.5px; font-weight: 700; color: #b9c6d8; margin-bottom: 6px; }
+#diagList { list-style: none; font-size: 12px; line-height: 1.9; color: #cdd8e6; }
+#diagList li.diag-ok { color: #9fd8b4; }
+#diagList li.diag-fail { color: #f3a3a3; }
+#diagList li.diag-run, #diagList li.diag-stuck { color: #ffd98a; }
+#diagList li.diag-info { color: #8fa5bd; font-size: 11px; line-height: 1.6; word-break: break-word; }
+#diagBtns { margin-top: 10px; display: flex; gap: 8px; justify-content: center; }
+#diagBtns[hidden] { display: none; }
+#diagBtns .ctlBtn { font-size: 13px; padding: 8px 14px; }
+
+/* visually-hidden but still activatable (label-bound file input) */
+.srOnly {
+  position: absolute; width: 1px; height: 1px; opacity: 0;
+  overflow: hidden; pointer-events: none;
+}
+label.ctlBtn { display: inline-block; }
+
+/* ---------- picture -> 3D conversion panel (Stage 2) ---------- */
+#convertOverlay {
+  position: fixed; inset: 0; z-index: 30;
+  display: flex; align-items: center; justify-content: center;
+  background: radial-gradient(ellipse at center, rgba(20,28,44,.9), rgba(5,8,14,.97));
+  padding: 18px; overflow-y: auto;
+}
+#convertOverlay.hidden { display: none; }
+#convertPreview {
+  max-width: 180px; max-height: 180px; border-radius: 12px;
+  margin: 12px auto 2px; display: block; object-fit: contain;
+  border: 1px solid rgba(255,255,255,.2);
+}
+#convertPreview[hidden] { display: none; }
+.convertBtns { margin-top: 14px; display: flex; gap: 8px; justify-content: center; align-items: center; }
+#btnDoConvert {
+  font-family: inherit; font-size: 16px; font-weight: 700;
+  padding: 11px 26px; border: none; border-radius: 12px;
+  background: linear-gradient(135deg, #e8436b, #b03a8c); color: #fff; cursor: pointer;
+  box-shadow: 0 8px 26px rgba(232,67,107,.35);
+}
+#btnDoConvert:disabled { opacity: .45; box-shadow: none; cursor: default; }
+#convertProgress { font-size: 13.5px; color: #9fd8b4; margin-top: 12px; min-height: 20px; white-space: pre-line; line-height: 1.7; }
+#convertProgress.err { color: #f3a3a3; }
 .linkBtn {
   font-family: inherit; margin-top: 10px; background: none; border: none;
   color: #8fc3ff; font-size: 13.5px; text-decoration: underline; cursor: pointer;
