@@ -50,6 +50,7 @@
   <!-- bottom controls -->
   <footer id="controls">
     <button id="btnLoadChar" class="ctlBtn">📂 تحميل شخصية</button>
+    <button id="btnConvert" class="ctlBtn">🖼️ تحويل صورة</button>
     <button id="btnTogglePip" class="ctlBtn">🎥 الكاميرا</button>
     <button id="btnSkel" class="ctlBtn">🦴 الهيكل: يعمل</button>
     <button id="btnCalib" class="ctlBtn">🎯 معايرة</button>
@@ -68,6 +69,25 @@
       <button id="btnStart">ابدأ</button>
       <div id="loadProgress"></div>
       <button id="btnLoadChar2" class="linkBtn">أو حمّل ملف شخصية (VRM / GLB / FBX / ZIP) من جهازك</button>
+      <button id="btnConvert2" class="linkBtn">أو حوّل صورة شخصية إلى مجسّم 3D</button>
+    </div>
+  </div>
+
+  <!-- picture -> 3D conversion panel (Stage 2) -->
+  <div id="convertOverlay" class="hidden">
+    <div class="card">
+      <div class="bigEmoji">🖼️</div>
+      <h1>تحويل صورة إلى مجسّم 3D</h1>
+      <p>اختر صورة شخصية واضحة من الأمام، ونحوّلها لك إلى مجسّم ثلاثي الأبعاد يتركّب على المسرح.</p>
+      <p class="privacy">⏳ التحويل يصير على معالج مجاني مشترك — ياخذ دقائق، والحصة اليومية محدودة. الصورة تنرسل لخدمة التحويل فقط حتى يتولّد المجسّم، وبعدها ينزّل المجسّم لجهازك.</p>
+      <img id="convertPreview" alt="الصورة المختارة" hidden>
+      <div class="convertBtns">
+        <button id="btnPickImage" class="ctlBtn">📷 اختر صورة</button>
+        <button id="btnDoConvert" disabled>حوّلها إلى 3D</button>
+      </div>
+      <div id="convertProgress"></div>
+      <button id="btnConvertClose" class="linkBtn">إغلاق</button>
+      <input type="file" id="fileImage" accept="image/*" hidden>
     </div>
   </div>
 
