@@ -254,8 +254,8 @@ jobs:
                       override fun onPermissionRequest(request: PermissionRequest) {
                           val wanted = request.resources
                           val granted = mutableListOf<String>()
-                          val cameraGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                          val audioGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                          val cameraGranted = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                          val audioGranted = ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                           if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in wanted && cameraGranted) {
                               granted.add(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
                           }
@@ -268,7 +268,7 @@ jobs:
                           }
                           if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in wanted) {
                               pendingPermissionRequest = request
-                              ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO), CAMERA_PERMISSION_REQUEST)
+                              ActivityCompat.requestPermissions(this@MainActivity, arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO), CAMERA_PERMISSION_REQUEST)
                               return
                           }
                           request.deny()
