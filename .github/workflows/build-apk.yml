@@ -84,7 +84,7 @@ jobs:
           for d in mdpi hdpi xhdpi xxhdpi xxxhdpi; do mkdir -p "android/app/src/main/res/mipmap-$d"; done
           test -f icons/icon-192.png
           test -f icons/icon-512.png
-          for d in mdpi hdpi xhdpi xxhdpi; do cp icons/icon-192.png "android/app/src/main/res/mipmap-$d/ic_launcher.png"; done
+          for d in mdpi hdpi xhdpi xxhdpi; do cp icons/icon-192.png "android/app/src/main/res/mipmap-$d/ic_launcher.png"; cp icons/icon-192.png "android/app/src/main/res/mipmap-$d/ic_launcher_round.png"; done
           cp icons/icon-512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
           cp icons/icon-512.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
           cp -r www android/app/src/main/assets/www
