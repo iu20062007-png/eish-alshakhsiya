@@ -320,6 +320,21 @@ function fingerCoverage(rig) {
   for (const side of ['left', 'right']) {
     let complete = 0, bones = 0;
     for (const f of FINGERS) {
+      /* ROUND 6: a thumb has exactly 3 joints in every rig, but
+         the segment NAMES differ by toolchain — VRM calls them
+         Metacarpal/Proximal/Distal (no Intermediate), Mixamo-
+         style GLBs use Proximal/Intermediate/Distal. Counting
+         against one fixed chain marked every rig of the other
+         family "incomplete" (a false warning Baqer saw on his
+         fully-rigged VRM, and the mirror-image false warning on
+         GLBs). The thumb is complete with ANY 3 of the 4 names. */
+      if (f === 'Thumb') {
+        let segs = 0;
+        for (const s of ['Metacarpal', 'Proximal', 'Intermediate', 'Distal']) if (rig.bones.has(side + f + s)) segs++;
+        bones += segs;
+        if (segs >= 3) complete++;
+        continue;
+      }
       let segs = 0;
       for (const s of FINGER_SEGMENTS) if (rig.bones.has(side + f + s)) segs++;
       if (rig.bones.has(side + f + 'Metacarpal')) bones++;
@@ -369,6 +384,24 @@ function installGltf(gltf, label) {
 
   if (vrm) {
     rig.kind = 'vrm'; rig.vrm = vrm;
+    /* ROUND 6 — the VRM 1.0 euler frame flip (complaint 1, the
+       "inversion"): a VRM 1.0 rig's normalized-bone frames are
+       the 0.x frames conjugated by a half-turn about Y, so the
+       same solved euler swings limbs the wrong way on 1.0 models
+       — Baqer's arms rose when the character's fell exactly
+       because his model is 1.0. Measured axis by axis on his
+       Draconia (1.0) against Alicia (0.x), identical injections:
+       upper-arm Z acts NEGATED (down-solve points UP), upper-arm
+       Y acts IDENTICAL, spine X acts NEGATED, and the head on
+       real face stills reads exactly (-x, ~y, -z) of the 0.x
+       reading — the signature of a Y half-turn conjugation,
+       (x, y, z) -> (-x, y, -z), NOT a full negation. The flip is
+       applied centrally where eulers become targets
+       (setTargetRotation / setRestTarget), so pose, hands, face,
+       the head fallback and the rest pose all inherit it, and
+       calibration (solve-space) is untouched. GLB/FBX rigs and
+       0.x VRMs keep the identity — the behaviour rounds 1-5 tuned. */
+    rig.eulerFlip = (vrm.meta && String(vrm.meta.metaVersion) === '1') ? { x: -1, y: 1, z: -1 } : null;
     VRMUtils.rotateVRM0(vrm);
     for (const name of VRM_BONES) {
       const node = vrm.humanoid.getNormalizedBoneNode(name);
@@ -623,9 +656,13 @@ function setTargetRotation(rig, boneName, rotation, dampener = 1, tau = 0.08) {
   const fx = rig.filters.get(boneName + ':x', kind);
   const fy = rig.filters.get(boneName + ':y', kind);
   const fz = rig.filters.get(boneName + ':z', kind);
-  let nx = fx.push((rotation.x || 0) * dampener, t);
-  let ny = fy.push((rotation.y || 0) * dampener, t);
-  let nz = fz.push((rotation.z || 0) * dampener, t);
+  /* ROUND 6: VRM 1.0 rigs take solved eulers through the Y
+     half-turn flip (see installGltf) — applied HERE, before the
+     filters, so held/cap comparisons stay in one rig space. */
+  const ef = rig.eulerFlip;
+  let nx = fx.push((rotation.x || 0) * dampener * (ef ? ef.x : 1), t);
+  let ny = fy.push((rotation.y || 0) * dampener * (ef ? ef.y : 1), t);
+  let nz = fz.push((rotation.z || 0) * dampener * (ef ? ef.z : 1), t);
   const held = rig.heldEulers.get(boneName);
   if (held) {
     const dx = wrapPi(nx - held[0]), dy = wrapPi(ny - held[1]), dz = wrapPi(nz - held[2]);
@@ -779,7 +816,24 @@ function applyHands(rig, riggedHand, sidePrefix, rejectFingers = null) {
   }
   for (const key of Object.keys(riggedHand)) {
     // Kalidokit keys look like "RightIndexProximal" — map to VRM "rightIndexProximal"
-    const bone = key.charAt(0).toLowerCase() + key.slice(1);
+    let bone = key.charAt(0).toLowerCase() + key.slice(1);
+    /* ROUND 6 — thumb chain remap: Kalidokit names the thumb's
+       middle joint "ThumbIntermediate", but the VRM humanoid
+       thumb has no Intermediate segment — its chain is
+       Metacarpal/Proximal/Distal. This write used to land on a
+       bone that exists in NO VRM rig and was silently dropped:
+       the thumb's base joint never moved on any VRM (and the
+       coverage audit counted every VRM's thumb incomplete for
+       the same reason). Kalidokit's three thumb rotations map
+       onto the VRM chain in order, so Intermediate drives the
+       Metacarpal. The remap is CONDITIONAL: rigs that DO carry
+       a ThumbIntermediate bone (Mixamo-style GLBs) keep the
+       native mapping untouched. */
+    if (bone.endsWith('ThumbIntermediate')
+        && !rig.bones.has(bone)
+        && rig.bones.has(bone.replace(/ThumbIntermediate$/, 'ThumbMetacarpal'))) {
+      bone = bone.replace(/ThumbIntermediate$/, 'ThumbMetacarpal');
+    }
     if (!bone.startsWith(sidePrefix)) continue;
     const seg = /Proximal|Intermediate|Distal|Metacarpal/.exec(bone)?.[0];
     if (rejectFingers && seg && rejectFingers.has(bone.replace(/(Proximal|Intermediate|Distal|Metacarpal)$/, ''))) continue;
@@ -873,7 +927,8 @@ function setRestTarget(rig, boneName, tau = 0.3) {
   if (!rig.getBone(boneName)) return;
   logWrite(boneName, { rest: 1 });
   const r = REST_ROTATIONS[boneName];
-  _e.set(r ? r[0] : 0, r ? r[1] : 0, r ? r[2] : 0);
+  const ef = rig.eulerFlip; // ROUND 6: rest lives in the same flipped frame on VRM 1.0
+  _e.set(r ? r[0] * (ef ? ef.x : 1) : 0, r ? r[1] * (ef ? ef.y : 1) : 0, r ? r[2] * (ef ? ef.z : 1) : 0);
   _q.setFromEuler(_e);
   rig.heldEulers.set(boneName, [_e.x, _e.y, _e.z]); // keep the hold/cap reference in sync
   const prev = rig.targets.get(boneName);
@@ -1767,7 +1822,17 @@ function posePlausible(lm, world) {
 function gateClose(now) {
   const badSince = humanGate.badSince;
   humanGate.open = false; humanGate.badSince = 0; humanGate.plausibleSince = 0; humanGate.plausibleCount = 0;
+  humanGate.segRef = null;
+  humanGate.chainCount = 0; humanGate.chainSince = 0; humanGate.prevSegs = null;
   trackState.poseFound = false;
+  /* ROUND 6 — complaint 3: a closed gate must leave NOTHING on
+     screen. Round 5 rested the bones but the skeleton buffers kept
+     their last points, so the overlay could keep drawing the
+     "person" it had last seen (on furniture, that drawing WAS the
+     complaint). Clear every buffer and fade state here; the draw
+     loop additionally refuses to draw at all while closed. */
+  skelBuf.pose = null; skelBuf.face = null; skelBuf.handL = null; skelBuf.handR = null;
+  skelAlpha.pose = 0; skelAlpha.face = 0; skelAlpha.handL = 0; skelAlpha.handR = 0;
   /* Fresh stillness references on the next acquisition — never
      compare joint positions across a release gap. */
   trackState.prevWorld = null; trackState.prevImg = null; trackState.stillRef = {};
@@ -1793,6 +1858,40 @@ function gateNoteAbsent(now) {
   if (!humanGate.badSince) humanGate.badSince = now;
   if (now - humanGate.badSince >= GATE_RELEASE_MS) gateClose(now);
 }
+/* ROUND 6 — complaint 3: rigid-body segment lengths for the
+   acquisition run. A real skeleton's bones do not change length:
+   shoulder width, torso length and limb segments are constant
+   (within estimator noise) for as long as the same body is in
+   frame. MediaPipe hallucinations on furniture are NOT rigid —
+   the "joints" wander over the objects, so the proportions drift
+   frame to frame even when every single frame, judged alone,
+   passes posePlausible's static ratio checks. The run therefore
+   keeps the first frame's segment lengths as a reference and a
+   plausible frame whose measurable segments drift >12% from it
+   RESTARTS the run instead of extending it. Segments whose
+   endpoints are not confidently visible are skipped, never
+   failed — same rule as posePlausible. */
+function gateSegs(lm, world) {
+  if (!world || world.length < 29) return null;
+  const vis = (i) => (lm[i] && typeof lm[i].visibility === 'number') ? lm[i].visibility : 1;
+  const seg = (a, b) => (vis(a) >= 0.5 && vis(b) >= 0.5) ? _segLen(world, a, b) : null;
+  const sm = { x: (world[11].x + world[12].x) / 2, y: (world[11].y + world[12].y) / 2, z: (world[11].z + world[12].z) / 2 };
+  const hm = { x: (world[23].x + world[24].x) / 2, y: (world[23].y + world[24].y) / 2, z: (world[23].z + world[24].z) / 2 };
+  const torso = (vis(11) >= 0.5 && vis(12) >= 0.5 && vis(23) >= 0.25 && vis(24) >= 0.25)
+    ? Math.hypot(sm.x - hm.x, sm.y - hm.y, sm.z - hm.z) : null;
+  return { sw: seg(11, 12), torso, uaL: seg(11, 13), uaR: seg(12, 14), faL: seg(13, 15), faR: seg(14, 16) };
+}
+function segsStable(ref, cur) {
+  if (!ref || !cur) return true; // nothing measurable to judge with
+  let compared = 0;
+  for (const k of Object.keys(ref)) {
+    const a = ref[k], b = cur[k];
+    if (a == null || b == null || a < 0.02) continue;
+    compared++;
+    if (Math.abs(b - a) / a > 0.12) return false;
+  }
+  return compared >= 2 ? true : true; // <2 comparable segments: no evidence of drift
+}
 /* Returns true when this frame may reach the solver. */
 function gateAdmit(lm, world, now) {
   humanGate.frames++;
@@ -1800,6 +1899,15 @@ function gateAdmit(lm, world, now) {
   if (plausible) humanGate.plausible++;
   if (!humanGate.open) {
     if (plausible) {
+      /* ROUND 6: proportion drift inside a run restarts it (see
+         gateSegs above). A real person walking in may produce one
+         outlier frame — the run simply restarts from the next
+         consistent frame; drifting furniture can never chain 4
+         consistent frames together. */
+      if (humanGate.plausibleSince && humanGate.segRef && !segsStable(humanGate.segRef, gateSegs(lm, world))) {
+        humanGate.plausibleSince = 0; humanGate.plausibleCount = 0; humanGate.segRef = null;
+        gateEvent('run-drift', now);
+      }
       /* Acquisition run: >=4 plausible frames spanning >=500ms
          with NO implausible detection in between (an implausible
          frame resets the run below). A run EXPIRES after 10s
@@ -1814,6 +1922,7 @@ function gateAdmit(lm, world, now) {
          already guards. */
       if (!humanGate.plausibleSince || now - humanGate.lastPlausibleAt > 10000) {
         humanGate.plausibleSince = now; humanGate.plausibleCount = 0;
+        humanGate.segRef = gateSegs(lm, world);
         gateEvent('plausible-run', now);
       }
       humanGate.plausibleCount++;
@@ -1823,7 +1932,37 @@ function gateAdmit(lm, world, now) {
         trackState.prevWorld = null; trackState.prevImg = null;
         gateEvent('open', now);
       }
-    } else { humanGate.plausibleSince = 0; humanGate.plausibleCount = 0; }
+      /* ROUND 6 (path B) — consistent-motion acquisition: during
+         vigorous real motion, MediaPipe's world-landmark segment
+         lengths wander more than 12% from the run's first frame
+         (the vigor clip's acquisition starved under path A alone:
+         9 gated frames before opening at sandbox cadence), but
+         they change only a few % BETWEEN adjacent frames — a
+         moving person is self-consistent frame to frame even
+         while drifting from the run start. Hallucinated
+         furniture proportions jump erratically between frames,
+         so a chain of >=8 consecutive plausible frames, each
+         within 12% of its predecessor, spanning >=1200ms, counts
+         as equivalent evidence. The fix6 furniture stream (which
+         oscillates proportions by up to ~19% between adjacent
+         frames) never chains more than 3. */
+      const segsNow = gateSegs(lm, world);
+      if (segsNow && humanGate.prevSegs && segsStable(humanGate.prevSegs, segsNow)) {
+        if (!humanGate.chainSince) humanGate.chainSince = now;
+        humanGate.chainCount = (humanGate.chainCount || 0) + 1;
+      } else {
+        humanGate.chainCount = 1; humanGate.chainSince = now;
+      }
+      humanGate.prevSegs = segsNow;
+      if (!humanGate.open && humanGate.chainCount >= 8 && now - humanGate.chainSince >= 1200) {
+        humanGate.open = true; humanGate.badSince = 0;
+        trackState.prevWorld = null; trackState.prevImg = null;
+        gateEvent('open-chain', now);
+      }
+    } else {
+      humanGate.plausibleSince = 0; humanGate.plausibleCount = 0; humanGate.segRef = null;
+      humanGate.chainCount = 0; humanGate.chainSince = 0; humanGate.prevSegs = null;
+    }
     return humanGate.open;
   }
   if (plausible) { humanGate.badSince = 0; return true; }
@@ -1840,6 +1979,10 @@ function gateAdmit(lm, world, now) {
    live in this path, and sandbox inference starvation made them
    unmeasurable through real video clips. */
 function processPoseFrame(lm, world, now) {
+  /* ROUND 6 — head-only mode: pose frames are ignored entirely.
+     The body stays at rest (staleness eases it there); only the
+     face path runs. */
+  if (headOnlyMode) return;
   /* FIX ROUND 5: the real-human gate sits between the pose
      model's output and everything below. A rejected frame is
      invisible to presence, the skeleton overlay and the solver. */
@@ -1981,8 +2124,10 @@ function processPoseFrame(lm, world, now) {
   }
   if (img) trackState.prevImg = img.map((p) => ({ x: p.x, y: p.y }));
   trackState.still = still;
-  const effGates = {};
+  let effGates = {};
   for (const k of Object.keys(gates)) effGates[k] = gates[k] && !still[k.replace('Core', '')];
+  /* (Recomputed after the solve, below: round 6 adds a settle
+     window that needs the solved eulers.) */
   const rig = currentRig;
   if (rig) {
     /* Flip rejection (research §3.2): directions from the world
@@ -1998,6 +2143,114 @@ function processPoseFrame(lm, world, now) {
       enableLegs: true,
     });
     if (rp) {
+      /* ROUND 6 — complaint 2 («انحناء ماكو ابدا»): torso pitch.
+         Kalidokit's calcHips hard-codes spine.x = 0 ("temp fix for
+         inaccurate X axis") and Pose.solve returns no Chest key at
+         all, so the solved torso could yaw and roll but NEVER hinge
+         — measured on Baqer's own video: spine.x was 0.000 in every
+         one of the recorded solves while he moved. The pitch is
+         therefore computed here from the shoulder–hip geometry of
+         the world landmarks: the angle of the torso vector away
+         from straight-up, around the shoulder axis. World landmarks
+         are y-down (head above hips = negative y) and z grows AWAY
+         from the camera (verified against Baqer's reference frames:
+         his nose sits at SMALLER z than his shoulders from the
+         front), so shoulders displaced toward the camera (−z) are
+         a forward bend and read as positive pitch. The value rides
+         the normal torso path — visibility gate, position-stillness
+         hold and the damped springs all apply unchanged.
+         SIGN + SPLIT, measured on the rigs (fix6 bend case): on
+         the reference rig a POSITIVE spine.x euler leans the
+         character BACKWARD (head travels -z), so the injected
+         euler is negative for a forward bend (the VRM 1.0 flip
+         mirrors it back on 1.0 rigs, whose head then travels +z
+         as well). Shares (before applyPose's dampeners
+         0.45 / 0.25): spine 1.0 x pitch, chest 0.8 x pitch —
+         sized so BOTH landed shares clear setTargetRotation's
+         0.12 rad hold radius at a 40-degree bend (spine lands
+         ~0.31 rad, chest ~0.12 rad); at shallow bends the chest
+         share falls under the radius and the spine alone hinges,
+         which reads fine. */
+      if (world && world.length >= 25) {
+        const smx = (world[11].x + world[12].x) / 2, smy = (world[11].y + world[12].y) / 2, smz = (world[11].z + world[12].z) / 2;
+        const hmx = (world[23].x + world[24].x) / 2, hmy = (world[23].y + world[24].y) / 2, hmz = (world[23].z + world[24].z) / 2;
+        const tx = smx - hmx, ty = smy - hmy, tz = smz - hmz;
+        const tLen = Math.hypot(tx, ty, tz);
+        if (tLen > 0.1) {
+          let pitch = Math.atan2(-tz, -ty);
+          pitch = Math.max(-1.0, Math.min(1.0, pitch));
+          if (Math.abs(pitch) < 0.03) pitch = 0;
+          const spineYaw = rp.Spine ? rp.Spine.y : 0;
+          rp.Spine = { ...(rp.Spine || {}), x: -pitch * 1.0 };
+          rp.Chest = { x: -pitch * 0.8, y: spineYaw * 0.5, z: 0 };
+          if (IS_TEST) window.__MIRROR.lastTorsoPitch = +pitch.toFixed(3);
+        }
+      }
+      /* ROUND 6 — the stillness hold's settle window. Measured
+         failure (fix6 arms case): a fast raise ramps the solve
+         through the per-axis filters (median-3 + One Euro) and
+         the 0.5 rad/write cap, which LAG the solve by design;
+         the moment the arm reaches the top and its positions go
+         still, the hold froze the target at the lagged mid-ramp
+         euler — a half-converged (y,z) mix that points the elbow
+         BACKWARD — and kept it there while the user held the
+         pose. The hold's purpose is blocking solver JITTER on
+         frozen frames, and jitter has a signature the settle
+         case does not: the solve itself changes between frames.
+         So while a limb is position-still: if its solve is
+         stable against the previous frame's solve (<0.03 rad on
+         the primary bone) AND the accepted (held) euler has not
+         yet converged to that solve (>0.08 rad away, compared in
+         rig space so the VRM 1.0 flip is accounted), the write
+         goes through and the target finishes its travel; the
+         hold engages the moment the target converges. A
+         jittering solve never opens the window, and a 30-frame
+         bound keeps a pathological solve from chasing forever.
+         Arms/legs only: their dampener is 1, so held-vs-solve is
+         an apples-to-apples compare; the torso (dampened writes)
+         keeps a short two-frame stable-solve window instead. */
+      {
+        const prim = { torso: rp.Spine, leftArm: rp.LeftUpperArm, rightArm: rp.RightUpperArm, leftLeg: rp.LeftUpperLeg, rightLeg: rp.RightUpperLeg };
+        const primBone = { torso: 'spine', leftArm: 'leftUpperArm', rightArm: 'rightUpperArm', leftLeg: 'leftUpperLeg', rightLeg: 'rightUpperLeg' };
+        if (!trackState.prevPrim) trackState.prevPrim = {};
+        const ef = rig.eulerFlip;
+        const settled = {};
+        for (const k of Object.keys(gates)) {
+          const limb = k.replace('Core', '');
+          let open = gates[k] && !still[limb];
+          if (!open && gates[k] && still[limb]) {
+            const cur = prim[limb], prev = trackState.prevPrim[limb];
+            let stable = false;
+            if (cur && prev) {
+              const d = Math.max(
+                Math.abs((cur.x || 0) - (prev.x || 0)),
+                Math.abs((cur.y || 0) - (prev.y || 0)),
+                Math.abs((cur.z || 0) - (prev.z || 0)));
+              stable = d < 0.03;
+            }
+            if (stable) {
+              if (limb === 'torso') {
+                if ((trackState.stillRun[limb] || 0) <= 2) open = true;
+              } else if ((trackState.stillRun[limb] || 0) <= 30) {
+                const held = rig.heldEulers.get(primBone[limb]);
+                if (!held) open = true;
+                else {
+                  const d = Math.max(
+                    Math.abs(held[0] - (cur.x || 0) * (ef ? ef.x : 1)),
+                    Math.abs(held[1] - (cur.y || 0) * (ef ? ef.y : 1)),
+                    Math.abs(held[2] - (cur.z || 0) * (ef ? ef.z : 1)));
+                  if (d > 0.08) open = true;
+                }
+              }
+            }
+          }
+          settled[k] = open;
+        }
+        effGates = settled;
+        for (const k of Object.keys(prim)) {
+          if (prim[k]) trackState.prevPrim[k] = { x: prim[k].x || 0, y: prim[k].y || 0, z: prim[k].z || 0 };
+        }
+      }
       applyPose(rig, rp, effGates, reject);
       /* Calibration validation sees the same frame (round 4). In
          tests, once injections have fed this calibration attempt they
@@ -2010,9 +2263,61 @@ function processPoseFrame(lm, world, now) {
       }
       if (IS_TEST) {
         const L = window.__MIRROR.rawPose;
-        L.push({ t: Math.round(now), lua: rp.LeftUpperArm, rua: rp.RightUpperArm, hipsPos: rp.Hips?.position || null });
+        /* Round 6: frame-local arm ground truth rides along with
+           the solve — wrist-minus-shoulder Y in image space
+           (negative = wrist ABOVE the shoulder, flip-invariant)
+           and in world space, so a probe can correlate the solved
+           elevation against what the camera actually saw without
+           needing video timestamps. */
+        L.push({
+          t: Math.round(now), lua: rp.LeftUpperArm, rua: rp.RightUpperArm, hipsPos: rp.Hips?.position || null,
+          imgArm: { l: +(lm[15].y - lm[11].y).toFixed(3), r: +(lm[16].y - lm[12].y).toFixed(3) },
+          wArm: { l: +(world[15].y - world[11].y).toFixed(3), r: +(world[16].y - world[12].y).toFixed(3) },
+          spine: rp.Spine || null,
+        });
         if (L.length > 4000) L.splice(0, L.length - 4000);
       }
+    }
+    /* ROUND 6 — pose head fallback (Baqer's add-on): applyPose
+       writes no head bones at all — the head has ONLY ever been
+       driven by the face solve, so with the face unavailable
+       (distance, lighting, face model still loading) the head sat
+       frozen while the body moved. When the face path is not live
+       but the body IS tracked, drive a COARSE head orientation
+       from the pose head keypoints instead: the nose's offset
+       from the ear midpoint is the face's forward vector, and its
+       yaw/pitch around the upright axes is the head's turn. It is
+       deliberately coarse (no roll, clamped, deadzoned) — the
+       face solve replaces it the moment a face is seen, and the
+       re-assert threshold keeps estimator jitter from crawling:
+       the target is rewritten only when the computed orientation
+       moved >0.015 rad from the last fallback write. */
+    if (rig && gates.torso && world && world.length >= 9
+        && vis(0) >= 0.5 && vis(7) >= 0.5 && vis(8) >= 0.5
+        && !partPresent('face', now)) {
+      const emx = (world[7].x + world[8].x) / 2, emy = (world[7].y + world[8].y) / 2, emz = (world[7].z + world[8].z) / 2;
+      const fdx = world[0].x - emx, fdy = world[0].y - emy, fdz = world[0].z - emz;
+      if (Math.hypot(fdx, fdy, fdz) > 0.03) {
+        /* Sign convention matched to Kalidokit Face.solve's head
+           euler (verified in Node against synthetic turned faces:
+           its head.y grows with the rotation whose nose offset
+           swings −x, its head.x grows when the nose dives), so the
+           fallback turns the head the SAME way the face solve
+           would — no visible flip when the face takes over. */
+        let hyaw = Math.max(-0.7, Math.min(0.7, Math.atan2(-fdx, -fdz)));
+        let hpitch = Math.max(-0.55, Math.min(0.55, Math.atan2(fdy, -fdz)));
+        if (Math.abs(hyaw) < 0.05) hyaw = 0;
+        if (Math.abs(hpitch) < 0.05) hpitch = 0;
+        const last = trackState.headFbLast;
+        if (!last || Math.abs(hyaw - last.yaw) > 0.015 || Math.abs(hpitch - last.pitch) > 0.015) {
+          trackState.headFbLast = { yaw: hyaw, pitch: hpitch };
+          setTargetRotation(rig, 'neck', { x: hpitch, y: hyaw, z: 0 }, 0.35, 0.09);
+          setTargetRotation(rig, 'head', { x: hpitch, y: hyaw, z: 0 }, 0.75, 0.09);
+          if (IS_TEST) window.__MIRROR.lastHeadFallback = { yaw: +hyaw.toFixed(3), pitch: +hpitch.toFixed(3) };
+        }
+      }
+    } else if (partPresent('face', now)) {
+      trackState.headFbLast = null; // the face solve owns the head again
     }
     /* Hands the hand-landmarker has lost but pose still sees: keep
        their fingers posed from pose keypoints. The supervision
@@ -2041,12 +2346,25 @@ function processPoseFrame(lm, world, now) {
   }
 }
 
-function runFaceStep(now) {
-  noteStep('face', now);
-  const t0 = performance.now();
-  try {
-    const res = faceLandmarker.detectForVideo(flipCanvas, now);
+/* Everything that happens with ONE detected face frame: presence,
+   the skeleton feed and the expression/head writes. Extracted from
+   runFaceStep in round 6 so the test harness can drive the REAL
+   face path with synthetic results (__MIRROR.debugFaceFrame /
+   debugDetectFace) — and so the human gate can sit on it. */
+function processFaceFrame(res, now) {
     if (res?.faceLandmarks?.length) {
+      /* ROUND 6 — head independence (Baqer's add-on, supersedes
+         the gate block this path briefly had): the head is NOT
+         part of the body gate. Baqer: «ما يتحرك رأس إذا وجه
+         مفصول» — the head sat frozen whenever the face was
+         decoupled from body tracking. A face the face-tracker
+         actually sees is a person, and it drives head/neck
+         rotation + expressions on its own — a face close-up with
+         no body in frame MUST move the head. The scope is hard:
+         applyFace writes ONLY neck/head bones and expression
+         targets, so a face can never open the body gate, move a
+         body bone, or translate the root. Body safety comes from
+         that scope, not from blocking the face. */
       trackState.faceFound = true; trackState.lastFaceAt = now;
       trackState.faceNeutral = false; trackState.fullRest = false;
       markSeen('face', now);
@@ -2094,17 +2412,42 @@ function runFaceStep(now) {
         }
       }
     } else trackState.faceFound = false;
-  } catch (e) { /* non-fatal */ }
+}
+function runFaceStep(now) {
+  noteStep('face', now);
+  const t0 = performance.now();
+  try { processFaceFrame(faceLandmarker.detectForVideo(flipCanvas, now), now); }
+  catch (e) { /* non-fatal */ }
   perfModel('face', t0);
 }
 
-function runHandStep(now) {
-  noteStep('hands', now);
-  const t0 = performance.now();
+/* Everything that happens with ONE detected hand frame: presence,
+   the skeleton feed, flip rejection, the stillness hold and the
+   finger/wrist writes. Extracted from runHandStep in round 6 so
+   the test harness can drive the REAL hand path with synthetic
+   results (__MIRROR.debugHandFrame / debugDetectHands) — and so
+   the human gate can sit on it. */
+function processHandFrame(res, now) {
   const seen = { left: false, right: false };
   const scores = { left: 0, right: 0 };
-  try {
-    const res = handLandmarker.detectForVideo(flipCanvas, now);
+  /* ROUND 6 — complaint 4 («ايدي صارت تتحكم بل جسم كامل»): in
+     round 5 this path was never gated. A lone hand in frame fed
+     the skeleton overlay and wrote finger/wrist targets with the
+     human gate closed — and because updateStaleness treats a
+     "seen" hand as present, it also kept the character out of its
+     rest state. A hand is not a person: while the gate is closed
+     a hand frame now changes NOTHING (no overlay, no writes, no
+     presence), and hand data can never open or sustain the gate —
+     the gate reads pose frames only. When the gate IS open, hand
+     writes stay exactly what they were: finger and wrist bones of
+     that hand, nothing else. Head-only mode silences hands for the
+     same reason: only the head runs there. */
+  if (headOnlyMode || !humanGate.open) {
+    trackState.handFound.left = false;
+    trackState.handFound.right = false;
+    trackState.handScores = scores;
+    return;
+  }
     if (res?.landmarks?.length) {
       window.__MIRROR.counts.hands++;
       const rig = currentRig;
@@ -2183,10 +2526,15 @@ function runHandStep(now) {
         }
       }
     }
-  } catch (e) { /* non-fatal */ }
   trackState.handFound.left = seen.left;
   trackState.handFound.right = seen.right;
   trackState.handScores = scores;
+}
+function runHandStep(now) {
+  noteStep('hands', now);
+  const t0 = performance.now();
+  try { processHandFrame(handLandmarker.detectForVideo(flipCanvas, now), now); }
+  catch (e) { /* non-fatal */ }
   perfModel('hands', t0);
 }
 
@@ -2397,6 +2745,27 @@ function skelUpdate(part, lm, now) {
 }
 
 let skelOn = true;
+/* ROUND 6 (Baqer's add-on) — head-only mode «الرأس فقط»: only the
+   head/face mirroring runs; the body stays at rest. For close-up
+   use, where the body is out of frame anyway. Persisted like a
+   settings toggle; default off. The head itself is INDEPENDENT
+   of this mode and of the body gate — see processFaceFrame and
+   the pose head fallback in processPoseFrame. */
+let headOnlyMode = false;
+try { headOnlyMode = localStorage.getItem('mirrorHeadOnly') === '1'; } catch (e) { /* private mode */ }
+function setHeadOnly(on) {
+  headOnlyMode = !!on;
+  try { localStorage.setItem('mirrorHeadOnly', headOnlyMode ? '1' : '0'); } catch (e) { /* ignore */ }
+  window.__MIRROR.headOnly = headOnlyMode;
+  const btn = $('btnHeadOnly');
+  if (btn) btn.textContent = headOnlyMode ? '🧑 الرأس فقط: يعمل' : '🧑 الرأس فقط: مطفي';
+  if (headOnlyMode) {
+    /* Body presence stops here; staleness eases every body bone
+       back to rest while the face keeps driving the head. */
+    trackState.poseFound = false;
+    setStatus('وضع الرأس فقط: الرأس والوجه بس يتحركون 🧑');
+  }
+}
 /* Fix-round-3 instrumentation: per-draw overlay record — the alpha each
    part was drawn with and the mean displacement of its drawn points
    since the previous draw (point jitter, in thousandths of frame
@@ -2417,6 +2786,23 @@ function skelJitter(part, lm) {
 }
 function drawSkeleton() {
   if (!skelCtx) return;
+  /* ROUND 6 — complaint 3: while the real-human gate is closed the
+     overlay draws NOTHING, unconditionally. Round 5 gated only the
+     pose path's buffer updates; the hand/face paths kept feeding
+     their buffers and this loop kept painting them, so a "person"
+     stayed drawn on furniture with no human in frame. gateClose
+     also clears the buffers now; this check is the hard stop. */
+  if (!humanGate.open && !skelBuf.face) {
+    /* Gate closed and no live face: draw nothing (round 6). The
+       face exception is the head-independence rule: a face the
+       tracker genuinely sees may show its own points (and move
+       the head) without a body — but the pose/hand buffers are
+       never fed while the gate is closed, so no body skeleton
+       can appear on furniture through this path. gateClose also
+       clears skelBuf.face, so a STALE face never lingers. */
+    if (skelCanvas.width) skelCtx.clearRect(0, 0, skelCanvas.width, skelCanvas.height);
+    return;
+  }
   const cw = skelCanvas.clientWidth, ch = skelCanvas.clientHeight;
   if (!skelOn || pipWrap.hidden || !cw || !ch || !sourceVideo || !sourceVideo.videoWidth) {
     if (skelCanvas.width) skelCtx.clearRect(0, 0, skelCanvas.width, skelCanvas.height);
@@ -2940,6 +3326,11 @@ $('btnSkel').addEventListener('click', () => {
   window.__MIRROR.skelOn = skelOn;
   $('btnSkel').textContent = skelOn ? '🦴 الهيكل: يعمل' : '🦴 الهيكل: مطفي';
 });
+$('btnHeadOnly').addEventListener('click', () => setHeadOnly(!headOnlyMode));
+/* Sync the toggle with the persisted state at boot (no status
+   message on a fresh load — setHeadOnly only speaks on change). */
+window.__MIRROR.headOnly = headOnlyMode;
+if (headOnlyMode) $('btnHeadOnly').textContent = '🧑 الرأس فقط: يعمل';
 $('btnCalib').addEventListener('click', () => {
   /* Round 4: the button is a small state machine of its own — press
      during a run cancels it; press while a calibration is active
@@ -3014,6 +3405,84 @@ if (IS_TEST) {
   };
   window.__MIRROR.startCalibration = startCalibration;
   window.__MIRROR.debugHands = (rh, side) => { if (currentRig && rh) applyHands(currentRig, rh, side, null); };
+  /* Fix-round-6: drive the REAL hand/face frame paths (gate,
+     stillness, flip rejection, writes) with synthetic landmarker
+     results — the same extraction pattern as debugPoseFrame. */
+  window.__MIRROR.debugHandFrame = (res, tMs) => {
+    processHandFrame(res, typeof tMs === 'number' ? tMs : performance.now());
+    return true;
+  };
+  window.__MIRROR.debugFaceFrame = (res, tMs) => {
+    processFaceFrame(res, typeof tMs === 'number' ? tMs : performance.now());
+    return true;
+  };
+  window.__MIRROR.setHeadOnly = (v) => setHeadOnly(!!v);
+  /* Fix-round-6: run the REAL landmarkers on a still image (a
+     frame extracted from Baqer's own reference video) and route
+     the result through the real pipeline. Sandbox video inference
+     samples a moving clip almost at random; a still makes the
+     measurement deterministic. The synthetic clock advances
+     150ms per call so repeated calls on the same still satisfy
+     the gate's acquisition timing exactly like a live stream. */
+  let debugDetectAt = 0;
+  const debugClock = () => { debugDetectAt = Math.max(debugDetectAt + 150, performance.now()); return debugDetectAt; };
+  /* detectForVideo timestamps stay on the REAL clock (strictly
+     increasing, +1ms guard): a synthetic clock running ahead of
+     the page's own pipeline would make the pipeline's next real
+     detect throw a non-monotonic-timestamp error. The synthetic
+     debugClock is only the frame time handed to process*Frame,
+     which never reaches MediaPipe. */
+  let debugDetectTs = 0;
+  const detectTs = () => { debugDetectTs = Math.max(debugDetectTs + 1, performance.now()); return debugDetectTs; };
+  /* The landmarkers run in VIDEO mode, so stills go through
+     detectForVideo on a scratch canvas (detect() would throw
+     "runningMode must be IMAGE"). */
+  const debugCanvas = document.createElement('canvas');
+  const debugDraw = (img) => {
+    debugCanvas.width = img.naturalWidth || img.width; debugCanvas.height = img.naturalHeight || img.height;
+    debugCanvas.getContext('2d').drawImage(img, 0, 0);
+    return debugCanvas;
+  };
+  window.__MIRROR.debugDetectPose = (img) => {
+    if (!poseLandmarker || !img) return null;
+    const res = poseLandmarker.detectForVideo(debugDraw(img), detectTs());
+    if (!res?.landmarks?.length) return { found: false };
+    const now = debugClock();
+    processPoseFrame(res.landmarks[0], res.worldLandmarks[0], now);
+    const W = res.worldLandmarks[0];
+    return {
+      found: true,
+      nose: W[0], shL: W[11], shR: W[12], hipL: W[23], hipR: W[24],
+      wristL: W[15], wristR: W[16],
+      imgWrist: { l: res.landmarks[0][15], r: res.landmarks[0][16] },
+      imgShoulder: { l: res.landmarks[0][11], r: res.landmarks[0][12] },
+      gateOpen: humanGate.open,
+    };
+  };
+  window.__MIRROR.debugDetectHands = (img) => {
+    if (!handLandmarker || !img) return null;
+    const res = handLandmarker.detectForVideo(debugDraw(img), detectTs());
+    if (!res?.landmarks?.length) return { found: false };
+    processHandFrame(res, debugClock());
+    return {
+      found: true,
+      hands: res.landmarks.length,
+      sides: (res.handedness || []).map((h) => h?.[0]?.categoryName || '?'),
+    };
+  };
+  window.__MIRROR.debugDetectFace = (img) => {
+    if (!faceLandmarker || !img) return null;
+    const res = faceLandmarker.detectForVideo(debugDraw(img), detectTs());
+    if (!res?.faceLandmarks?.length) return { found: false };
+    processFaceFrame(res, debugClock());
+    const bs = blendDict(res);
+    return {
+      found: true,
+      jawOpen: +(bs.jawOpen || 0).toFixed(3),
+      blinkL: +(bs.eyeBlinkLeft || 0).toFixed(3), blinkR: +(bs.eyeBlinkRight || 0).toFixed(3),
+      smile: +(((bs.mouthSmileLeft || 0) + (bs.mouthSmileRight || 0)) / 2).toFixed(3),
+    };
+  };
   window.__MIRROR.getTarget = (bone) => {
     const t = currentRig?.targets.get(bone);
     return t ? [+t.q.x.toFixed(3), +t.q.y.toFixed(3), +t.q.z.toFixed(3), +t.q.w.toFixed(3)] : null;
@@ -3023,6 +3492,35 @@ if (IS_TEST) {
     if (!b) return null;
     const e = new THREE.Euler().setFromQuaternion(b.quaternion, 'XYZ');
     return [+e.x.toFixed(3), +e.y.toFixed(3), +e.z.toFixed(3)];
+  };
+  /* Round 6: world-space direction from one bone's node to a child
+     node's — the convention-free ground truth for "which way does
+     the character's limb actually point" (three.js is y-up:
+     dir.y > 0 means the child sits ABOVE the parent). */
+  window.__MIRROR.getBoneWorldPos = (bone) => {
+    const b = currentRig?.getBone(bone);
+    if (!b) return null;
+    const p = new THREE.Vector3();
+    b.getWorldPosition(p);
+    return [+p.x.toFixed(3), +p.y.toFixed(3), +p.z.toFixed(3)];
+  };
+  window.__MIRROR.getBoneWorldQuat = (bone) => {
+    const b = currentRig?.getBone(bone);
+    if (!b) return null;
+    const q = new THREE.Quaternion();
+    b.getWorldQuaternion(q);
+    return [+q.x.toFixed(4), +q.y.toFixed(4), +q.z.toFixed(4), +q.w.toFixed(4)];
+  };
+  window.__MIRROR.getBoneWorldDir = (bone, child) => {
+    const a = currentRig?.getBone(bone), b = currentRig?.getBone(child);
+    if (!a || !b) return null;
+    const pa = new THREE.Vector3(), pb = new THREE.Vector3();
+    a.getWorldPosition(pa); b.getWorldPosition(pb);
+    const d = pb.sub(pa);
+    const len = d.length();
+    if (len < 1e-6) return null;
+    d.divideScalar(len);
+    return [+d.x.toFixed(3), +d.y.toFixed(3), +d.z.toFixed(3)];
   };
 }
 
