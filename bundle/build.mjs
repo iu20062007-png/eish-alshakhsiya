@@ -1,6 +1,6 @@
 /* APK bundle build — esbuild.
    Produces dist/app.bundle.js: a single classic (non-module) IIFE
-   script containing app/js/app.js + three + three-vrm + kalidokit
+   script containing js/app.js + three + three-vrm + kalidokit
    + @mediapipe/tasks-vision (JS) + jszip.
 
    Deliberately NOT in the bundle:
@@ -28,9 +28,9 @@ await build({
   alias: {
     kalidokit: path.join(here, 'node_modules/kalidokit/dist/kalidokit.es.js'),
   },
-  /* app/js/app.js lives outside this folder; its bare imports
-     ('three', '@pixiv/three-vrm', '@mediapipe/tasks-vision')
-     resolve from THIS project's node_modules. */
+  /* js/app.js lives outside this folder; its bare imports
+    ('three', '@pixiv/three-vrm', '@mediapipe/tasks-vision')
+    resolve from THIS project's node_modules. */
   nodePaths: [path.join(here, 'node_modules')],
   define: { 'process.env.NODE_ENV': '"production"' },
   minify: true,
