@@ -58,6 +58,9 @@ window.__MIRROR = {
   flipByBone: {},   // fix-round-4 instrumentation: flip rejections per bone
   poseDiag: [],     // fix-round-4 instrumentation: per-pose-step gates/still/reject/vis
   initLog: [],      // fix-round-4 (P0): timestamped init steps — no silent stall is invisible again
+  diagSteps: [],    // fix-round-5: the SAME steps, rendered live on the start screen
+  humanGate: null,  // fix-round-5: real-human gate state + event log
+  compatMode: false,
   inferMaxW: 640,   // fix-round-4: current adaptive inference long-side cap
   calibLog: [],     // fix-round-4 instrumentation: calibration state-machine events
 };
@@ -924,6 +927,82 @@ function withTimeout(promise, ms, label) {
     new Promise((_, reject) => setTimeout(() => reject(new Error('timeout:' + label + '>' + ms + 'ms')), ms)),
   ]);
 }
+
+/* ============================================================
+   FIX ROUND 5 — VISIBLE STARTUP DIAGNOSTICS.
+   Rounds 1–4 all passed this sandbox and then failed on Baqer's
+   phone in ways the sandbox never reproduced, while the start
+   screen said only «جارٍ التحضير…». Now every startup step is
+   listed LIVE on the start screen (Arabic, under «ابدأ»): the
+   step appears when it starts and settles with ✓/✗ + elapsed
+   ms. A step that outlives its budget stays on screen flagged
+   ⏳ and the «وضع التوافق» / «إعادة المحاولة» buttons appear —
+   the list itself is the bug report, no more guessing. Steps
+   are mirrored into __MIRROR.diagSteps for tests. Covered:
+   module load, environment (WebGL2 + user agent), WASM fileset,
+   pose-lite create, camera permission, camera stream start,
+   first pose solve. The START flow is instrumented too, not
+   only init: the camera steps live in startWithCamera.
+   ============================================================ */
+const DIAG_BUDGETS = { module: 30000, env: 5000, wasm: 23000, pose: 18000, camera: 17000, stream: 13000, firstpose: 20000 };
+const diagSteps = window.__MIRROR.diagSteps;
+function diagRender() {
+  const ul = $('diagList');
+  if (!ul) return;
+  ul.innerHTML = '';
+  for (const s of diagSteps) {
+    const li = document.createElement('li');
+    li.className = 'diag-' + s.state;
+    const mark = s.state === 'ok' ? '✓' : s.state === 'fail' ? '✗' : s.state === 'info' ? '•' : '⏳';
+    li.textContent = mark + ' ' + s.label
+      + (s.ms != null ? ' — ' + Math.round(s.ms) + 'ms' : '')
+      + (s.info ? ' (' + s.info + ')' : '');
+    ul.appendChild(li);
+  }
+}
+function diagStart(id, label) {
+  let s = diagSteps.find((x) => x.id === id);
+  if (!s) { s = { id, label, state: 'run', ms: null, info: '', t0: performance.now() }; diagSteps.push(s); }
+  else { s.state = 'run'; s.ms = null; s.info = ''; s.t0 = performance.now(); }
+  diagRender();
+  return s;
+}
+function diagSettle(id, ok, info) {
+  const s = diagSteps.find((x) => x.id === id);
+  if (!s) return;
+  s.state = ok ? 'ok' : 'fail';
+  s.ms = performance.now() - s.t0;
+  if (info) s.info = String(info).slice(0, 90);
+  diagRender();
+}
+function diagNote(id, label, info) {
+  let s = diagSteps.find((x) => x.id === id);
+  if (!s) { s = { id, label, state: 'info', ms: 0, info: '', t0: performance.now() }; diagSteps.push(s); }
+  if (info) s.info = String(info).slice(0, 150);
+  diagRender();
+}
+/* Watchdog: a step still running past its budget is flagged
+   'stuck' on screen and the escape buttons are revealed. */
+let diagWatchTimer = null;
+function diagWatch(onStuck) {
+  if (diagWatchTimer) clearInterval(diagWatchTimer);
+  diagWatchTimer = setInterval(() => {
+    const now = performance.now();
+    let stuck = null;
+    for (const s of diagSteps) {
+      if (s.state === 'run' && now - s.t0 > (DIAG_BUDGETS[s.id] || 20000)) { s.state = 'stuck'; stuck = s; }
+    }
+    if (stuck) { diagRender(); if (onStuck) onStuck(stuck); }
+  }, 500);
+}
+function diagFirstPoseDone() {
+  const s = diagSteps.find((x) => x.id === 'firstpose');
+  if (s && s.state === 'run') diagSettle('firstpose', true);
+}
+/* Compatibility mode (وضع التوافق): CPU delegate only, pose
+   LITE only, face/hands never attach, simplest camera request.
+   The escape hatch when a phone's GPU path stalls. */
+let compatMode = false;
 /* Round 2 (MOCAP-RESEARCH §2.1): explicit confidences — detection stays
    0.5, presence/tracking 0.4 (that pair decides how long an already-
    found person is held onto; the 0.5 defaults silently gave up). */
@@ -975,14 +1054,21 @@ async function attachAuxLandmarkers(vision, delegate) {
 async function initTracking() {
   let webgl2 = false;
   try { webgl2 = !!document.createElement('canvas').getContext('webgl2'); } catch (e) { /* no webgl2 */ }
-  window.__MIRROR.delegateInfo = { requested: 'GPU', webgl2 };
-  let lastErr = null;
-  for (const delegate of ['GPU', 'CPU']) {
+  window.__MIRROR.delegateInfo = { requested: compatMode ? 'CPU-compat' : 'GPU', webgl2 };
+  diagNote('env', 'بيئة التشغيل', `WebGL2: ${webgl2 ? 'متاح' : 'غير متاح'} · ${navigator.userAgent}`);
+  /* Retry after a partial success: pose already exists — the
+     diag steps settle instantly instead of re-creating. */
+  if (poseLandmarker) { diagSettle('wasm', true, 'جاهز من المحاولة السابقة'); diagSettle('pose', true, 'جاهز'); return; }
+  diagStart('wasm', 'تحميل محرك التتبع (WASM)');
+  diagStart('pose', 'إنشاء نموذج الجسم');
+  let lastErr = null, wasmOk = false;
+  for (const delegate of (compatMode ? ['CPU'] : ['GPU', 'CPU'])) {
     let vision = null;
     const tW = performance.now();
     try {
       vision = await withTimeout(FilesetResolver.forVisionTasks(MP_WASM), INIT_TMO.wasm, 'wasm-' + delegate);
       initLog('wasm-' + delegate, tW, true);
+      wasmOk = true;
     } catch (e) { initLog('wasm-' + delegate, tW, false, e); lastErr = e; continue; }
     const tP = performance.now();
     try {
@@ -991,14 +1077,23 @@ async function initTracking() {
     } catch (e) {
       initLog('pose-lite-' + delegate, tP, false, e);
       lastErr = e; poseLandmarker = null;
-      window.__MIRROR.delegateInfo.requested = 'CPU-fallback';
+      if (!compatMode) window.__MIRROR.delegateInfo.requested = 'CPU-fallback';
       continue;
     }
     window.__MIRROR.delegate = delegate;
     window.__MIRROR.poseModel = 'lite';
-    attachAuxLandmarkers(vision, delegate); // background — readiness is pose-only
+    diagSettle('wasm', true, delegate);
+    diagSettle('pose', true, 'lite · ' + delegate + (compatMode ? ' · وضع التوافق' : ''));
+    if (compatMode) initLog('aux-skipped-compat', performance.now(), true);
+    else attachAuxLandmarkers(vision, delegate); // background — readiness is pose-only
     return;
   }
+  /* Settle each diag step with ITS OWN verdict — the wasm step
+     must not carry the pose step's error (round-5 test caught
+     the on-screen list blaming WASM for a pose-create timeout). */
+  if (wasmOk) diagSettle('wasm', true, 'المحرك حمّل — المشكلة بعدها');
+  else diagSettle('wasm', false, lastErr ? String(lastErr).slice(0, 60) : '');
+  diagSettle('pose', false, lastErr ? String(lastErr).slice(0, 60) : 'فشل على GPU وCPU');
   throw lastErr || new Error('pose init failed on GPU and CPU');
 }
 
@@ -1563,11 +1658,178 @@ function runPoseStep(now) {
   const t0 = performance.now();
   try {
     const res = poseLandmarker.detectForVideo(flipCanvas, now);
+    diagFirstPoseDone(); // round 5: the pipeline answered — first-solve step settles
+    if (IS_TEST && res?.landmarks?.length) {
+      /* Round 5 diagnosis hook: the last RAW pose frame, before
+         the human gate — lets a probe see exactly which
+         plausibility check a real clip fails. */
+      window.__MIRROR.lastRawPose = { lm: res.landmarks[0], world: res.worldLandmarks?.[0] || null };
+    }
     if (res?.landmarks?.length && res?.worldLandmarks?.length) {
       processPoseFrame(res.landmarks[0], res.worldLandmarks[0], now);
-    } else { trackState.poseFound = false; trackState.prevWorld = null; trackState.prevImg = null; }
+    } else {
+      trackState.poseFound = false; trackState.prevWorld = null; trackState.prevImg = null;
+      gateNoteAbsent(now); // round 5: no detection at all also counts toward gate release
+    }
   } catch (e) { /* transient inference errors are non-fatal */ }
   perfModel('pose', t0);
+}
+
+/* ============================================================
+   FIX ROUND 5 — REAL-HUMAN GATE (Baqer, 2026-12-07: «شخصيه
+   تلتقط اي شي كجسم، مفروض تلتقط بس انسان»). The pose model
+   hallucinates a full skeleton on floor clutter, and round 2's
+   lenient presence/tracking (0.4) then HELD that garbage as a
+   person. The gate separates the two concerns the old code
+   conflated: ACQUISITION is strict (anatomical plausibility),
+   HOLDING stays exactly as lenient as rounds 2–4 made it. While
+   the gate is closed the solver never sees the frame: no pose
+   writes, no root motion, no pose presence, no skeleton — the
+   character rests and the status line says «أبحث عن شخص...».
+   Once open, only a SUSTAINED ~0.7s of implausible/absent
+   frames releases back to searching; single bad frames fall
+   through the grace window unchanged, so the gate works at the
+   PERSON level and round-4 limb/hold behavior cannot regress.
+   ============================================================ */
+const GATE_ACQUIRE_MS = 500, GATE_RELEASE_MS = 700;
+const humanGate = {
+  open: false, plausibleSince: 0, plausibleCount: 0, badSince: 0, lastPlausibleAt: 0,
+  frames: 0, plausible: 0, mirrored: 0, events: [],
+};
+window.__MIRROR.humanGate = humanGate;
+function gateEvent(type, now) {
+  humanGate.events.push({ t: Math.round(now), type });
+  if (humanGate.events.length > 300) humanGate.events.splice(0, humanGate.events.length - 300);
+}
+const _segLen = (W, a, b) => Math.hypot(W[a].x - W[b].x, W[a].y - W[b].y, W[a].z - W[b].z);
+function posePlausible(lm, world) {
+  if (!lm || !world || lm.length < 33 || world.length < 33) return false;
+  const vis = (i) => (lm[i] && typeof lm[i].visibility === 'number') ? lm[i].visibility : 1;
+  /* Core keypoints must be confidently seen — clutter "people"
+     usually fail here or on proportions below. The floor is
+     PER-GROUP: nose + shoulders at 0.5, but HIPS at 0.25. The
+     first version demanded 0.5 from hips too and locked out
+     every waist-up user: on the signing clip the hips sit at
+     the frame edge with visibility 0.24–0.41 while their
+     POSITIONS are tracked perfectly (width ratio 1.5, torso
+     0.44m, head dot −0.75 — probe-signing.js). Hip geometry is
+     cross-validated by the width ratio, torso length and head
+     checks below, so a lower visibility floor for hips alone
+     costs the gate nothing against clutter. */
+  if (Math.min(vis(0), vis(11), vis(12)) < 0.5) return false;
+  if (Math.min(vis(23), vis(24)) < 0.25) return false;
+  /* Head on the far side of the shoulder line from the hips —
+     segment geometry, not strict verticality: a deep bend keeps
+     the head beyond the shoulder line (dot ≈ 0 or negative);
+     a head found among the hips (dot → +1) is not a person. */
+  const sm = { x: (world[11].x + world[12].x) / 2, y: (world[11].y + world[12].y) / 2, z: (world[11].z + world[12].z) / 2 };
+  const hm = { x: (world[23].x + world[24].x) / 2, y: (world[23].y + world[24].y) / 2, z: (world[23].z + world[24].z) / 2 };
+  const nx = world[0].x - sm.x, ny = world[0].y - sm.y, nz = world[0].z - sm.z;
+  const tx = hm.x - sm.x, ty = hm.y - sm.y, tz = hm.z - sm.z;
+  const nLen = Math.hypot(nx, ny, nz), tLen = Math.hypot(tx, ty, tz);
+  if (nLen < 0.05 || tLen < 0.15) return false;
+  if ((nx * tx + ny * ty + nz * tz) / (nLen * tLen) > 0.45) return false;
+  /* Body proportions — world landmarks are metric, so these are
+     real anatomical ratios, not image guesses. */
+  const sw = _segLen(world, 11, 12), hw = _segLen(world, 23, 24);
+  if (hw < 0.05 || sw / hw < 0.9 || sw / hw > 3.4) return false;
+  /* Limb segment ratios (upper ≈ fore, thigh ≈ shin) on every
+     limb that is visible enough to measure. An unmeasurable
+     limb is SKIPPED, never failed — occlusion is not evidence:
+     a waist-up person (signing, close-up) has no measurable
+     legs and must still be admitted on their arms; the first
+     version of this gate demanded a measurable leg and locked
+     out every waist-up user (loader suite: signing clip, pose
+     detections 0). What is non-negotiable: at least one limb
+     must measure, at least one must pass, and a limb category
+     that measures must not fail on both sides. */
+  const limbRatio = (a, b, c) => {
+    if (Math.min(vis(a), vis(b), vis(c)) < 0.5) return null;
+    const d = _segLen(world, b, c);
+    if (d < 0.05) return null;
+    const r = _segLen(world, a, b) / d;
+    return (r >= 0.55 && r <= 1.8) ? true : false;
+  };
+  const arms = [limbRatio(11, 13, 15), limbRatio(12, 14, 16)].filter((x) => x !== null);
+  const legs = [limbRatio(23, 25, 27), limbRatio(24, 26, 28)].filter((x) => x !== null);
+  if (!arms.length && !legs.length) return false;
+  if (arms.length && arms.every((x) => !x)) return false;
+  if (legs.length && legs.every((x) => !x)) return false;
+  if (![...arms, ...legs].some((x) => x)) return false;
+  /* Torso-vs-leg proportion, only when the legs are actually
+     measurable — estimated out-of-frame legs prove nothing. */
+  if (legs.length) {
+    const legLen = (_segLen(world, 23, 25) + _segLen(world, 25, 27) + _segLen(world, 24, 26) + _segLen(world, 26, 28)) / 2;
+    if (legLen < 0.3 || tLen / legLen < 0.4 || tLen / legLen > 1.35) return false;
+  }
+  return true;
+}
+function gateClose(now) {
+  const badSince = humanGate.badSince;
+  humanGate.open = false; humanGate.badSince = 0; humanGate.plausibleSince = 0; humanGate.plausibleCount = 0;
+  trackState.poseFound = false;
+  /* Fresh stillness references on the next acquisition — never
+     compare joint positions across a release gap. */
+  trackState.prevWorld = null; trackState.prevImg = null; trackState.stillRef = {};
+  const ev = { t: Math.round(now), type: 'close' };
+  if (badSince) ev.badSince = Math.round(badSince);
+  humanGate.events.push(ev);
+  if (humanGate.events.length > 300) humanGate.events.splice(0, humanGate.events.length - 300);
+}
+/* Test-only freeze for the absence path: the sandbox page's own
+   (empty) pipeline interleaves real-clock absence notes between
+   synthetic-frame drives and would release the gate mid-drive.
+   Production has exactly one frame source and never sets this. */
+let gateAbsentFrozen = false;
+function gateNoteAbsent(now) {
+  if (gateAbsentFrozen) return;
+  /* While SEARCHING, an empty frame is just "still searching" —
+     it does NOT reset the acquisition run (the run is broken by
+     an implausible DETECTION, or by a >400ms gap between
+     plausible frames, handled in gateAdmit). While HOLDING, an
+     empty frame is the strongest no-person signal there is and
+     counts toward release exactly like an implausible one. */
+  if (!humanGate.open) return;
+  if (!humanGate.badSince) humanGate.badSince = now;
+  if (now - humanGate.badSince >= GATE_RELEASE_MS) gateClose(now);
+}
+/* Returns true when this frame may reach the solver. */
+function gateAdmit(lm, world, now) {
+  humanGate.frames++;
+  const plausible = posePlausible(lm, world);
+  if (plausible) humanGate.plausible++;
+  if (!humanGate.open) {
+    if (plausible) {
+      /* Acquisition run: >=4 plausible frames spanning >=500ms
+         with NO implausible detection in between (an implausible
+         frame resets the run below). A run EXPIRES after 10s
+         without a plausible frame, so scattered detections can
+         never accumulate across a disappearance — but mere
+         no-detection gaps do not reset it: inference cadence is
+         uneven (steps seconds apart in this sandbox — a 4s
+         expiry starved re-acquisition on the busy FBX page —
+         ~30/s on the phone), and a per-gap limit made real-clip
+         acquisition impossible at sandbox cadence while adding
+         nothing on the phone, where the implausible-reset
+         already guards. */
+      if (!humanGate.plausibleSince || now - humanGate.lastPlausibleAt > 10000) {
+        humanGate.plausibleSince = now; humanGate.plausibleCount = 0;
+        gateEvent('plausible-run', now);
+      }
+      humanGate.plausibleCount++;
+      humanGate.lastPlausibleAt = now;
+      if (humanGate.plausibleCount >= 4 && now - humanGate.plausibleSince >= GATE_ACQUIRE_MS) {
+        humanGate.open = true; humanGate.badSince = 0;
+        trackState.prevWorld = null; trackState.prevImg = null;
+        gateEvent('open', now);
+      }
+    } else { humanGate.plausibleSince = 0; humanGate.plausibleCount = 0; }
+    return humanGate.open;
+  }
+  if (plausible) { humanGate.badSince = 0; return true; }
+  if (!humanGate.badSince) humanGate.badSince = now;
+  if (now - humanGate.badSince >= GATE_RELEASE_MS) { gateClose(now); return false; }
+  return true; // grace window: mirror as before, never twitchy
 }
 
 /* Everything that happens with ONE detected pose frame: presence,
@@ -1578,6 +1840,18 @@ function runPoseStep(now) {
    live in this path, and sandbox inference starvation made them
    unmeasurable through real video clips. */
 function processPoseFrame(lm, world, now) {
+  /* FIX ROUND 5: the real-human gate sits between the pose
+     model's output and everything below. A rejected frame is
+     invisible to presence, the skeleton overlay and the solver. */
+  if (!gateAdmit(lm, world, now)) {
+    if (IS_TEST) {
+      const D = window.__MIRROR.poseDiag;
+      D.push({ t: Math.round(now), gated: true });
+      if (D.length > 4000) D.splice(0, D.length - 4000);
+    }
+    return;
+  }
+  humanGate.mirrored++;
   trackState.poseFound = true; trackState.lastPoseAt = now; trackState.fullRest = false;
   markSeen('pose', now);
   window.__MIRROR.counts.pose++;
@@ -2309,8 +2583,11 @@ function updateBadges() {
   const dlg = window.__MIRROR.delegate ? ` · ${window.__MIRROR.delegate}` : '';
   setBadge(badgeFps, `عرض ${rateOf(renderTimes, nowMs)} · تتبع ${rateOf(inferTimes, nowMs)} إطار/ث${dlg}`, null);
   /* While calibration is active it owns the status line (round 4) —
-     round 3's prompt was overwritten by this very line within 400ms. */
-  if (!calib.active) setStatus((bodyOn || faceOn) ? 'الشخصية تقلّدك الآن 🪞' : 'الكاميرا شغّالة — قرّب بوجهك وجسمك للكاميرا');
+     round 3's prompt was overwritten by this very line within 400ms.
+     ROUND 5: the mirror claim is the HUMAN GATE's to make — the
+     character "mirrors you" only while a verified person is held;
+     otherwise the line honestly says it is still searching. */
+  if (!calib.active) setStatus(humanGate.open ? 'الشخصية تقلّدك الآن 🪞' : '🔍 أبحث عن شخص... قف أمام الكاميرا حتى يظهر جسمك كاملاً');
 }
 
 function tick() {
@@ -2357,7 +2634,24 @@ function tick() {
 /* ============================================================
    START / SOURCES / UI
    ============================================================ */
+/* getUserMedia with its OWN timeout (round 5): in some WebViews
+   the call never settles when the native permission flow breaks,
+   and the old code awaited it bare — the start screen hung with
+   no step to blame. A request that loses the race is orphaned:
+   if it ever resolves late, its tracks are stopped at once. */
+function gumWithTimeout(constraints, ms) {
+  let orphaned = false;
+  const p = navigator.mediaDevices.getUserMedia(constraints);
+  p.then((s) => { if (orphaned) s.getTracks().forEach((t) => t.stop()); }, () => {});
+  return Promise.race([
+    p,
+    new Promise((_, reject) => setTimeout(() => { orphaned = true; reject(new Error('timeout:getUserMedia>' + ms + 'ms')); }, ms)),
+  ]);
+}
+
 async function startWithCamera() {
+  const panel = $('diagPanel');
+  if (panel) panel.hidden = false;
   setProgress('جارٍ تحميل نماذج التتبع (مرة واحدة)…');
   await initTracking();
   setProgress('جارٍ فتح الكاميرا…');
@@ -2365,24 +2659,42 @@ async function startWithCamera() {
      capped at <=640px on the long side anyway, so 1080p frames only
      cost capture/upload/scale time on a mid-range phone — the
      tracking rate is worth more than pixels nobody infers from. The
-     PiP preview still looks sharp at 720p. */
-  const attempts = [
-    { video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 }, facingMode: 'user' }, audio: false },
-    { video: { facingMode: 'user' }, audio: false },
-  ];
+     PiP preview still looks sharp at 720p. Round 5: compatibility
+     mode asks for the plainest possible stream. */
+  const attempts = compatMode
+    ? [{ video: { facingMode: 'user' }, audio: false }]
+    : [
+      { video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 }, facingMode: 'user' }, audio: false },
+      { video: { facingMode: 'user' }, audio: false },
+    ];
+  diagStart('camera', 'إذن الكاميرا وفتحها');
   let stream = null, lastErr = null;
   for (const c of attempts) {
-    try { stream = await navigator.mediaDevices.getUserMedia(c); break; }
+    try { stream = await gumWithTimeout(c, 15000); break; }
     catch (e) { lastErr = e; }
   }
-  if (!stream) throw lastErr || new Error('getUserMedia failed');
+  if (!stream) { diagSettle('camera', false, lastErr ? String(lastErr).slice(0, 60) : ''); throw lastErr || new Error('getUserMedia failed'); }
   const track = stream.getVideoTracks()[0];
   if (track?.getSettings) {
     const s = track.getSettings();
     window.__MIRROR.capture = { width: s.width, height: s.height, frameRate: s.frameRate };
   }
+  diagSettle('camera', true, window.__MIRROR.capture ? `${window.__MIRROR.capture.width}×${window.__MIRROR.capture.height}` : '');
+  diagStart('stream', 'بدء بث الكاميرا');
   pipVideo.srcObject = stream;
-  await pipVideo.play();
+  try {
+    await withTimeout((async () => {
+      await pipVideo.play();
+      if (pipVideo.readyState < 2) {
+        await new Promise((res, rej) => {
+          const to = setTimeout(() => rej(new Error('timeout:first-frame')), 10000);
+          pipVideo.addEventListener('loadeddata', () => { clearTimeout(to); res(); }, { once: true });
+        });
+      }
+    })(), 12000, 'stream');
+  } catch (e) { diagSettle('stream', false, String(e).slice(0, 60)); throw e; }
+  diagSettle('stream', true);
+  diagStart('firstpose', 'أول تحليل للجسم');
   sourceVideo = pipVideo;
   pipWrap.hidden = false;
   if (window.__MIRROR.capture) {
@@ -2413,13 +2725,29 @@ function beginRunning() {
   setStatus('الكاميرا شغّالة — قرّب بوجهك وجسمك للكاميرا');
 }
 
-$('btnStart').addEventListener('click', async () => {
+/* Round 5: one start flow, three entries — «ابدأ», «إعادة
+   المحاولة» (same mode), «وضع التوافق» (CPU + lite + plainest
+   camera). The diag watchdog reveals the escape buttons the
+   moment any step outlives its budget, and a failed attempt
+   reveals them too. */
+let startInFlight = false;
+async function startFlow(compat) {
+  if (startInFlight) return;
+  startInFlight = true;
+  compatMode = !!compat;
+  window.__MIRROR.compatMode = compatMode;
+  const btns = $('diagBtns');
+  if (btns) btns.hidden = true;
   $('btnStart').disabled = true;
   $('btnStart').textContent = 'ابدأ';
+  diagWatch(() => { if (btns) btns.hidden = false; });
   try { await startWithCamera(); }
   catch (e) {
     console.error(e);
     window.__MIRROR.errors.push('start: ' + String(e));
+    /* Any step still marked running died with this attempt —
+       settle it as failed so the on-screen list names it. */
+    for (const s of diagSteps) if (s.state === 'run' || s.state === 'stuck') diagSettle(s.id, false, 'توقفت المحاولة هنا');
     /* Round 4 (P0): a failed start is a CLEAR error with a retry —
        never the old silent «جارٍ التحضير…» forever. */
     const timedOut = String(e).includes('timeout:');
@@ -2428,8 +2756,12 @@ $('btnStart').addEventListener('click', async () => {
       : '⚠️ ما قدرنا نفتح الكاميرا أو نحمّل النماذج.\nتأكد من إذن الكاميرا ومن اتصال الإنترنت (أول مرة فقط).');
     $('btnStart').textContent = 'إعادة المحاولة';
     $('btnStart').disabled = false;
-  }
-});
+    if (btns) btns.hidden = false;
+  } finally { startInFlight = false; }
+}
+$('btnStart').addEventListener('click', () => startFlow(compatMode));
+$('btnCompat').addEventListener('click', () => startFlow(true));
+$('btnDiagRetry').addEventListener('click', () => startFlow(compatMode));
 
 const fileInput = $('fileChar');
 async function pickCharacter(file) {
@@ -2472,8 +2804,26 @@ function setConvertState(s) {
   convert.state = s;
   btnDoConvert.disabled = convert.busy || !convert.file;
 }
-function openConvertPanel() { convPanel.classList.remove('hidden'); }
-function closeConvertPanel() { convPanel.classList.add('hidden'); }
+/* Round 5: the panel and the start overlay NEVER stack. Opened
+   from the start screen, the panel dismisses the overlay (on
+   Baqer's phone the overlay kept eating his taps — the «اختر
+   صورة» button was visible but unreachable, so the gallery
+   never opened); closing the panel before start brings the
+   overlay back. Once the app is running the overlay is already
+   gone and nothing changes. */
+let convertOpenedOverStart = false;
+function openConvertPanel() {
+  convertOpenedOverStart = !overlay.classList.contains('hidden');
+  if (convertOpenedOverStart) overlay.classList.add('hidden');
+  convPanel.classList.remove('hidden');
+  convert.overlayDismissed = convertOpenedOverStart;
+}
+function closeConvertPanel() {
+  convPanel.classList.add('hidden');
+  if (convertOpenedOverStart && !running) overlay.classList.remove('hidden');
+  convertOpenedOverStart = false;
+  convert.overlayDismissed = false;
+}
 convert.openPanel = openConvertPanel;
 convert.closePanel = closeConvertPanel;
 
@@ -2551,11 +2901,21 @@ async function runConversion() {
 }
 convert.run = runConversion;
 
-$('btnPickImage').addEventListener('click', () => imageInput.click());
+/* Round 5: there is deliberately NO click handler for the pick
+   button any more. «اختر صورة» is a real <label for="fileImage">
+   in index.html — the browser/WebView opens the gallery from
+   the label's own native activation, a genuine user gesture.
+   The old path (button handler -> input.click() after the tap)
+   silently did nothing in Baqer's WebView. */
 imageInput.addEventListener('change', () => {
   const f = imageInput.files[0];
   imageInput.value = '';
-  if (!f) return;
+  if (!f) {
+    /* The environment handed back no file (chooser cancelled or
+       the WebView returned nothing) — say so, never stay silent. */
+    setConvertProgress('⚠️ ما تم اختيار أي صورة — اضغط «اختر صورة» وجرّب مرة ثانية', true);
+    return;
+  }
   if (!/^image\//.test(f.type) && !/\.(png|jpe?g|webp|bmp)$/i.test(f.name || '')) {
     convertFail('⚠️ هالملف مو صورة — اختر صورة (PNG أو JPG)');
     return;
@@ -2637,6 +2997,9 @@ if (IS_TEST) {
     processPoseFrame(imgLm, worldLm, typeof tMs === 'number' ? tMs : performance.now());
     return true;
   };
+  /* Fix-round-5: isolate synthetic gate drives from the page's
+     own empty pipeline steps (see gateAbsentFrozen). */
+  window.__MIRROR.debugGateFreezeAbsent = (v) => { gateAbsentFrozen = !!v; };
   window.__MIRROR.resetCalibration = () => {
     calib.offsets.clear(); calib.done = false; calib.active = false; calib.phase = 'idle';
     rootHome = null; rootHomeAcc = null; rootSolvesSeen = 0;
@@ -2665,6 +3028,16 @@ if (IS_TEST) {
 
 /* boot: default character + render loop; test mode auto-starts */
 (async () => {
+  /* Round 5 diagnostics: reaching this line IS the module-load
+     step settling (if the CDN imports had failed, this file
+     would never run and the inline watchdog in index.html says
+     so on screen instead). The environment line (WebGL2 + user
+     agent) is recorded now too — initTracking refreshes it. */
+  diagSteps.push({ id: 'module', label: 'تحميل مكتبات التطبيق', state: 'ok', ms: Math.round(performance.now()), info: '', t0: 0 });
+  diagRender();
+  let bootWebgl2 = false;
+  try { bootWebgl2 = !!document.createElement('canvas').getContext('webgl2'); } catch (e) { /* no webgl2 */ }
+  diagNote('env', 'بيئة التشغيل', `WebGL2: ${bootWebgl2 ? 'متاح' : 'غير متاح'} · ${navigator.userAgent}`);
   /* The default character is also timeout-guarded (round 4, P0): a
      stalled fetch must never keep the render/step loops — or the
      start button — from coming up. */
@@ -2674,6 +3047,9 @@ if (IS_TEST) {
   stepLoop();
   if (IS_TEST) {
     window.__MIRROR.state = 'test-init';
+    /* Round 5 test hook: ?compat=1 boots straight into
+       compatibility mode so the CPU-only path is exercised. */
+    if (TEST.get('compat') === '1') { compatMode = true; window.__MIRROR.compatMode = true; }
     try {
       if (TEST.get('video')) await startWithVideoFile(TEST.get('video'));
       else await startWithCamera();
