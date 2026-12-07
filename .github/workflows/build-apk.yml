@@ -93,9 +93,18 @@ jobs:
                   versionCode 2
                   versionName "1.1"
               }
+              signingConfigs {
+                  release {
+                      storeFile file("debug.keystore")
+                      storePassword "android"
+                      keyAlias "androiddebugkey"
+                      keyPassword "android"
+                  }
+              }
               buildTypes {
                   release {
                       minifyEnabled false
+                      signingConfig signingConfigs.release
                   }
               }
               compileOptions {
@@ -323,6 +332,9 @@ jobs:
           if [ ! -x gradlew ]; then
             curl -fL -o gradlew "https://github.com/gradle/gradle/raw/v${GRADLE_VERSION}.0/gradlew"
             chmod +x gradlew
+          fi
+          if [ ! -f app/debug.keystore ]; then
+            keytool -genkeypair -v -keystore app/debug.keystore -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android -dname "CN=Android Debug,O=Android,C=US"
           fi
           ./gradlew assembleRelease --stacktrace
       - name: Upload APK
