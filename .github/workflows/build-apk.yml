@@ -71,7 +71,7 @@ jobs:
           test -f www/js/app.bundle.js || { echo "::error::www/js/app.bundle.js is missing"; exit 1; }
           # index-apk.html says "importmap" in a comment; match the tag, not the word.
           if grep -qE '<script[^>]*importmap' www/index.html; then echo "::error::www/index.html still declares an importmap"; exit 1; fi
-          echo "Remaining URLs in www/js/app.bundle.js (license/docs strings are warnings only):":
+          echo "Remaining URLs in www/js/app.bundle.js (license/docs strings are warnings only):"
           perl -0777 -pe 's{/\*.*?\*/}{}gs' www/js/app.bundle.js | grep -oE "https?://[^\"')<>]*" | sort -u
           if perl -0777 -pe 's{/\*.*?\*/}{}gs' www/js/app.bundle.js | grep -oE "https?://[^\"')<>]*" | grep -qE "storage\.googleapis\.com|cdn\.jsdelivr\.net/npm/(@mediapipe|jszip)"; then echo "::error::Runtime external URLs remain in www/js/app.bundle.js"; exit 1; fi
           test -f www/vendor/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs
