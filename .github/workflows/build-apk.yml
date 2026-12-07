@@ -61,13 +61,19 @@ jobs:
           while IFS= read -r url; do [ -n "$url" ] || continue; echo "Downloading model $url"; curl -fsSL -o "www/models/$(basename "$url")" "$url"; done < /tmp/model_urls.txt
           while IFS= read -r url; do [ -n "$url" ] || continue; sed -i "s|$url|models/$(basename "$url")|g" www/js/app.js www/js/app.bundle.js; done < /tmp/model_urls.txt
           sed -i 's|https://cdn.jsdelivr.net/npm/|vendor/npm/|g' www/index.html www/js/app.js www/js/app.bundle.js
+          # Bundle rewrites: match the runtime URLs as fixed strings, not regex.
+          while IFS= read -r url; do [ -n "$url" ] || continue; perl -pi -e "s{\Q$url\E}{models/$(basename "$url")}g" www/js/app.bundle.js; done < /tmp/model_urls.txt
+          U='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm' B='vendor/npm/@mediapipe/tasks-vision@0.10.14/wasm' perl -pi -e 's{\Q$ENV{U}\E}{$ENV{B}}g' www/js/app.bundle.js
+          perl -pi -e 's{\Qhttps://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js\E}{}g' www/js/app.bundle.js
           echo "Remaining external URLs in app files (should be none):"
           grep -R -n "https://" www/index.html www/js/app.js www/css || echo "none"
           # Shell-rebuild guards.
           test -f www/js/app.bundle.js || { echo "::error::www/js/app.bundle.js is missing"; exit 1; }
           # index-apk.html says "importmap" in a comment; match the tag, not the word.
           if grep -qE '<script[^>]*importmap' www/index.html; then echo "::error::www/index.html still declares an importmap"; exit 1; fi
-          if perl -0777 -pe 's{/\*.*?\*/}{}gs' www/js/app.bundle.js | grep -oE "https?://[^\"')<>]*" | grep -vE "https?://(localhost|127\.0\.0\.1)([:/]|$)" | grep -vE "https?://(www\.w3\.org|schemas\.)" | grep -q .; then echo "::error::External URLs remain in www/js/app.bundle.js"; exit 1; fi
+          echo "Remaining URLs in www/js/app.bundle.js (license/docs strings are warnings only):":
+          perl -0777 -pe 's{/\*.*?\*/}{}gs' www/js/app.bundle.js | grep -oE "https?://[^\"')<>]*" | sort -u
+          if perl -0777 -pe 's{/\*.*?\*/}{}gs' www/js/app.bundle.js | grep -oE "https?://[^\"')<>]*" | grep -qE "storage\.googleapis\.com|cdn\.jsdelivr\.net/npm/(@mediapipe|jszip)"; then echo "::error::Runtime external URLs remain in www/js/app.bundle.js"; exit 1; fi
           test -f www/vendor/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs
           test -d www/vendor/npm/@mediapipe/tasks-vision@0.10.14/wasm
           test -f www/models/face_landmarker.task
