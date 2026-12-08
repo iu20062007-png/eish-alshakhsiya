@@ -3445,7 +3445,15 @@ async function startWithCamera() {
         });
       }
     })(), 12000, 'stream');
-  } catch (e) { diagSettle('stream', false, String(e).slice(0, 60)); throw e; }
+  } catch (e) {
+    diagSettle('stream', false, String(e).slice(0, 60));
+    /* FIX ROUND 8: release the just-acquired stream — a captured-
+       but-dead camera would otherwise stay held by this page and
+       a retry could hit NotReadableError on the next attempt. */
+    stream.getTracks().forEach((t) => t.stop());
+    pipVideo.srcObject = null;
+    throw e;
+  }
   diagSettle('stream', true);
   diagStart('firstpose', 'أول تحليل للجسم');
   sourceVideo = pipVideo;
@@ -3484,6 +3492,19 @@ function beginRunning() {
    camera). The diag watchdog reveals the escape buttons the
    moment any step outlives its budget, and a failed attempt
    reveals them too. */
+/* FIX ROUND 8 — plain-Arabic reason for a failed start, taken
+   from the error's own identity: a permission denial must SAY it
+   is a permission denial (and where to fix it), not hide behind
+   the old generic «check the camera / your internet» line. */
+function startErrorText(e) {
+  const name = (e && e.name) || '';
+  const msg = String(e || '');
+  if (name === 'NotAllowedError' || name === 'SecurityError') return '⚠️ الكاميرا مرفوضة — فعّل إذن الكاميرا من إعدادات التطبيق، وبعدها اضغط «ابدأ التتبع» مرة ثانية';
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') return '⚠️ ما لقينا كاميرا شغّالة على هالجهاز';
+  if (name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError') return '⚠️ الكاميرا مشغولة بتطبيق ثاني — سكّره وجرّب مرة ثانية';
+  if (msg.includes('timeout:')) return '⚠️ الكاميرا أو نماذج التتبع ما ردّت بوقتها — اضغط «إعادة المحاولة» وجرّب مرة ثانية';
+  return '⚠️ ما قدرنا نفتح الكاميرا أو نحمّل النماذج — اضغط «إعادة المحاولة» وجرّب مرة ثانية';
+}
 let startInFlight = false;
 async function startFlow(compat) {
   if (startInFlight) return;
@@ -3503,11 +3524,15 @@ async function startFlow(compat) {
        settle it as failed so the on-screen list names it. */
     for (const s of diagSteps) if (s.state === 'run' || s.state === 'stuck') diagSettle(s.id, false, 'توقفت المحاولة هنا');
     /* Round 4 (P0): a failed start is a CLEAR error with a retry —
-       never the old silent «جارٍ التحضير…» forever. */
-    const timedOut = String(e).includes('timeout:');
-    setProgress(timedOut
-      ? '⚠️ نماذج التتبع ما ردّت بوقتها — الاتصال بطيء أو النموذج علّق.\nاضغط «إعادة المحاولة» وجرّب مرة ثانية.'
-      : '⚠️ ما قدرنا نفتح الكاميرا أو نحمّل النماذج.\nتأكد من إذن الكاميرا ومن اتصال الإنترنت (أول مرة فقط).');
+       never the old silent «جارٍ التحضير…» forever. FIX ROUND 8:
+       the reason is named (denied / missing / busy / timeout) and
+       mirrored to the ALWAYS-visible status line — setProgress
+       writes inside the start overlay, which is HIDDEN in the
+       round-7 load-first state, so a denied camera there looked
+       like a silent no-op with the frame badge stuck at ٠. */
+    const why = startErrorText(e);
+    setProgress(why);
+    setStatus(why);
     $('btnStart').textContent = 'إعادة المحاولة';
     $('btnStart').disabled = false;
     if (btns) btns.hidden = false;
@@ -3615,7 +3640,20 @@ $('btnLoadChar2').addEventListener('click', () => fileInput.click());
    cancelled the feature («الغيه... وركزي على باقي اشياء»).
    The convert buttons/panel and all convert wiring were deleted;
    loading a ready-made model file («تحميل شخصية») is untouched. */
-$('btnTogglePip').addEventListener('click', () => { pipWrap.hidden = !pipWrap.hidden; });
+/* FIX ROUND 8 — «الكاميرا» must START the camera, not just peek:
+   Baqer tapped it expecting the camera to open and got a silent
+   toggle of an EMPTY preview box (no stream existed yet), so the
+   camera looked dead and the frame badge sat at ٠. Now: not
+   running yet -> run the normal start flow (the preview appears
+   the moment the stream lands); already running -> keep the old
+   preview show/hide toggle. (Audit note: there is NO front/back
+   switch anywhere in this app — this button never switched
+   cameras; the toggle above is its only running-state behavior,
+   preserved as-is.) */
+$('btnTogglePip').addEventListener('click', () => {
+  if (!running) { startFlow(compatMode); return; }
+  pipWrap.hidden = !pipWrap.hidden;
+});
 $('btnSkel').addEventListener('click', () => {
   skelOn = !skelOn;
   window.__MIRROR.skelOn = skelOn;
