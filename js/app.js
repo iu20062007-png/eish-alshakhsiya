@@ -620,6 +620,7 @@ async function loadCharacterFile(file) {
    APPLYING SOLVED MOTION TO THE RIG
    ============================================================ */
 const _e = new THREE.Euler(), _q = new THREE.Quaternion(), _v = new THREE.Vector3();
+const _off = new THREE.Vector3(), _pq = new THREE.Quaternion(); // round 7: root-offset frame conversion
 const easeK = (dt, tau) => 1 - Math.exp(-dt / Math.max(tau, 0.001));
 
 const wrapPi = (a) => Math.atan2(Math.sin(a), Math.cos(a));
@@ -663,6 +664,10 @@ function setTargetRotation(rig, boneName, rotation, dampener = 1, tau = 0.08) {
   let nx = fx.push((rotation.x || 0) * dampener * (ef ? ef.x : 1), t);
   let ny = fy.push((rotation.y || 0) * dampener * (ef ? ef.y : 1), t);
   let nz = fz.push((rotation.z || 0) * dampener * (ef ? ef.z : 1), t);
+  if (IS_TEST) {
+    if (!window.__MIRROR.lastFiltered) window.__MIRROR.lastFiltered = {};
+    window.__MIRROR.lastFiltered[boneName] = [+nx.toFixed(3), +ny.toFixed(3), +nz.toFixed(3)];
+  }
   const held = rig.heldEulers.get(boneName);
   if (held) {
     const dx = wrapPi(nx - held[0]), dy = wrapPi(ny - held[1]), dz = wrapPi(nz - held[2]);
@@ -673,8 +678,21 @@ function setTargetRotation(rig, boneName, rotation, dampener = 1, tau = 0.08) {
        get a small 0.04 rad one (round 2): round 1's 0 let every jittery
        finger solve through, and the world-landmark solve jitters more
        than the image-space one did; real finger motion is far larger
-       than 0.04 rad per solve, so responsiveness is unaffected. */
-    const radius = isFinger ? 0.04 : (boneName === 'head' || boneName === 'neck') ? 0.01 : 0.12;
+       than 0.04 rad per solve, so responsiveness is unaffected.
+       SPINE STAGE (2026-12-07): the three vertebrae get 0.06 — the
+       torso channels are already double-smoothed (torso EMA +
+       this filter bank + the position-stillness hold), and the
+       chest's legitimate per-joint share lands at 0.131 rad after
+       its 0.25 dampener, only ~1.1x the generic 0.12 radius: the
+       spine suite's sidebend case measured the chest roll landing
+       BISTABLY (0.110–0.145 rad in 5 of 8 rig/direction runs,
+       0.000–0.007 in the other 3 — the filtered value settled a
+       hair under the radius and the write never landed). 0.06
+       restores a ~2x margin while staying well above the smoothed
+       solve's jitter floor; the noise case's landed-yaw bound
+       guards the change on real data. */
+    const radius = isFinger ? 0.04 : (boneName === 'head' || boneName === 'neck') ? 0.01
+      : (boneName === 'spine' || boneName === 'chest' || boneName === 'upperChest') ? 0.06 : 0.12;
     if (m < radius) { logWrite(boneName, { held: 1 }); return; } // solver noise — hold the accepted pose
     const isArm = /UpperArm|LowerArm|Hand$/.test(boneName);
     const cap = isFinger ? 0.6 : isArm ? 0.5 : 0.85;
@@ -798,6 +816,52 @@ function applyPose(rig, rp, gates, reject = null) {
     if (reject && reject.has(bone)) continue; // 180° flip solve — dropped, previous target kept
     setTargetRotation(rig, bone, calRot(bone, rp[kName]), 1, 0.055);
   }
+  /* ROUND 7 (full-rig binding pass, Draconia audit) — coupled
+     drives for the humanoid bones Kalidokit 1.1.5 never solves.
+     Measured solver output (Node, synthetic person): Pose.solve
+     returns ONLY the 12 POSE_BONE_MAP keys + Hips + Spine — no
+     Chest (the app injects it from torso geometry in
+     processPoseFrame), no shoulders, no feet, no toes, no
+     upperChest. Those bones exist in the rig (Draconia carries
+     all of them) but no path ever wrote them, so they sat at
+     bind pose forever. Each is now driven as a fixed share of
+     its parent joint's solve — the standard retarget coupling
+     for solver-less joints, inheriting the parent joint's gate,
+     flip rejection and calibration:
+       shoulders   <- upperArm x 0.22 (clavicle follows arm lift)
+       upperChest  <- chest    per-axis shares (SPINE STAGE:
+                     {x 0.45, y 0.139, z 0.267} — the vertebra
+                     distribution documented in processPoseFrame;
+                     pitch keeps round 7's 0.45, yaw/roll take
+                     their own anatomical shares of rp.Chest)
+       feet        <- lowerLeg x 0.65 (the ankle rides the shin)
+       toes        <- lowerLeg x 0.60 (~ the derived foot value;
+                     an earlier 0.325 share fell under
+                     setTargetRotation's 0.12 rad hold radius on
+                     real leg swings and the toes never moved at
+                     all — measured by the coverage suite)
+     Shares are deliberately partial: the coupled bone follows
+     its parent without ever equalling it, which is how these
+     joints behave (ankle and clavicle both counter-rotate
+     against their parent in natural motion). A share may be a
+     single number (all axes) or a per-axis {x, y, z}. */
+  const couple = (bone, src, share, gateOk) => {
+    if (!src || !gateOk || !rig.bones.has(bone)) return;
+    if (reject && reject.has(bone)) return;
+    const sh = typeof share === 'number' ? { x: share, y: share, z: share } : share;
+    setTargetRotation(rig, bone, calRot(bone, {
+      x: (src.x || 0) * sh.x, y: (src.y || 0) * sh.y, z: (src.z || 0) * sh.z,
+    }), 1, 0.055);
+  };
+  for (const side of ['left', 'right']) {
+    const S = side === 'left' ? 'Left' : 'Right';
+    const armGate = (side + 'ArmCore') in gates ? gates[side + 'ArmCore'] : gates.torso;
+    couple(side + 'Shoulder', rp[S + 'UpperArm'], 0.22, armGate);
+    const shin = rp[S + 'LowerLeg'];
+    couple(side + 'Foot', shin, 0.65, gates[side + 'Leg']);
+    couple(side + 'Toes', shin, 0.6, gates[side + 'Leg']);
+  }
+  couple('upperChest', rp.Chest, { x: 0.45, y: 0.139, z: 0.267 }, gates.torso);
 }
 
 /* Finger curl gain (research §4.3): Kalidokit under-reads flexion and
@@ -814,33 +878,73 @@ function applyHands(rig, riggedHand, sidePrefix, rejectFingers = null) {
       calibAccum(key.charAt(0).toLowerCase() + key.slice(1), riggedHand[key]);
     }
   }
+  const capSide = sidePrefix === 'left' ? 'Left' : 'Right';
+  const writeFinger = (bone, srcRot) => {
+    const seg = /Proximal|Intermediate|Distal|Metacarpal/.exec(bone)?.[0];
+    if (rejectFingers && seg && rejectFingers.has(bone.replace(/(Proximal|Intermediate|Distal|Metacarpal)$/, ''))) return;
+    let rot = calRot(bone, srcRot);
+    const gain = seg ? FINGER_GAIN[seg] : 1;
+    if (gain !== 1 && rot) rot = { x: rot.x || 0, y: rot.y || 0, z: (rot.z || 0) * gain };
+    setTargetRotation(rig, bone, rot, 1, 0.05);
+  };
+  /* THUMB CHAIN MAPPING (round 6, completed in the hands stage
+     2026-12-08). Kalidokit's three thumb rotations are the joint
+     angles at hand landmarks 1 (base/CMC), 2 (MCP) and 3 (IP),
+     keyed Proximal/Intermediate/Distal. Rig thumb chains vary:
+       VRM 1.0:  Metacarpal / Proximal / Distal (3 distinct nodes)
+       Mixamo:   Proximal / Intermediate / Distal (3 distinct)
+       Alicia (VRM 0.x via three-vrm): FOUR names over THREE
+         distinct nodes — Metacarpal is the base joint, Proximal
+         and Intermediate ALIAS the same middle node, Distal the
+         tip (measured: identical world positions for the two
+         middle names).
+     Round 6 name-mapped with one conditional remap
+     (Intermediate->Metacarpal when no Intermediate bone exists),
+     which left two measured defects: on Draconia it SWAPPED the
+     base and middle angles (CMC got the MCP angle and vice
+     versa — both joints moved, so coverage passed, but the
+     distribution was wrong), and on Alicia the base joint was
+     orphaned entirely (the remap never fires when an
+     Intermediate NAME exists, even aliased: metacarpal delta
+     measured 0.000 through a full fist) while the middle node
+     received two different joint angles on alternating pushes.
+     The mapping is now POSITIONAL: Kalidokit's three rotations
+     drive the rig's DISTINCT thumb nodes in chain order
+     (base -> tip). A rig with all four segments distinct keeps
+     name mapping for the three named joints and gets its
+     Metacarpal as a 0.85 couple of the base rotation; a chain
+     shorter than three distinct nodes keeps the round-6
+     behaviour (name mapping + the conditional remap). */
+  const thumbKeys = ['ThumbProximal', 'ThumbIntermediate', 'ThumbDistal']
+    .map((k) => capSide + k).filter((k) => riggedHand[k]);
+  const chainNames = ['ThumbMetacarpal', 'ThumbProximal', 'ThumbIntermediate', 'ThumbDistal']
+    .map((s) => sidePrefix + s).filter((n) => rig.bones.has(n));
+  const chain = [];
+  for (const n of chainNames) if (!chain.some((m) => rig.getBone(m) === rig.getBone(n))) chain.push(n);
+  let thumbPositional = false;
+  if (thumbKeys.length === 3 && chain.length === 3) {
+    thumbPositional = true;
+    for (let i = 0; i < 3; i++) writeFinger(chain[i], riggedHand[thumbKeys[i]]);
+  } else if (thumbKeys.length === 3 && chain.length === 4) {
+    thumbPositional = true;
+    writeFinger(chain[1], riggedHand[thumbKeys[0]]);
+    writeFinger(chain[2], riggedHand[thumbKeys[1]]);
+    writeFinger(chain[3], riggedHand[thumbKeys[2]]);
+    const base = riggedHand[thumbKeys[0]];
+    if (base) writeFinger(chain[0], { x: (base.x || 0) * 0.85, y: (base.y || 0) * 0.85, z: (base.z || 0) * 0.85 });
+  }
   for (const key of Object.keys(riggedHand)) {
     // Kalidokit keys look like "RightIndexProximal" — map to VRM "rightIndexProximal"
     let bone = key.charAt(0).toLowerCase() + key.slice(1);
-    /* ROUND 6 — thumb chain remap: Kalidokit names the thumb's
-       middle joint "ThumbIntermediate", but the VRM humanoid
-       thumb has no Intermediate segment — its chain is
-       Metacarpal/Proximal/Distal. This write used to land on a
-       bone that exists in NO VRM rig and was silently dropped:
-       the thumb's base joint never moved on any VRM (and the
-       coverage audit counted every VRM's thumb incomplete for
-       the same reason). Kalidokit's three thumb rotations map
-       onto the VRM chain in order, so Intermediate drives the
-       Metacarpal. The remap is CONDITIONAL: rigs that DO carry
-       a ThumbIntermediate bone (Mixamo-style GLBs) keep the
-       native mapping untouched. */
-    if (bone.endsWith('ThumbIntermediate')
+    if (thumbPositional && bone.startsWith(sidePrefix + 'Thumb')) continue;
+    if (!thumbPositional
+        && bone.endsWith('ThumbIntermediate')
         && !rig.bones.has(bone)
         && rig.bones.has(bone.replace(/ThumbIntermediate$/, 'ThumbMetacarpal'))) {
       bone = bone.replace(/ThumbIntermediate$/, 'ThumbMetacarpal');
     }
     if (!bone.startsWith(sidePrefix)) continue;
-    const seg = /Proximal|Intermediate|Distal|Metacarpal/.exec(bone)?.[0];
-    if (rejectFingers && seg && rejectFingers.has(bone.replace(/(Proximal|Intermediate|Distal|Metacarpal)$/, ''))) continue;
-    let rot = calRot(bone, riggedHand[key]);
-    const gain = seg ? FINGER_GAIN[seg] : 1;
-    if (gain !== 1 && rot) rot = { x: rot.x || 0, y: rot.y || 0, z: (rot.z || 0) * gain };
-    setTargetRotation(rig, bone, rot, 1, 0.05);
+    writeFinger(bone, riggedHand[key]);
   }
 }
 
@@ -851,6 +955,7 @@ const clamp01 = (v) => Math.max(0, Math.min(1, v || 0));
    ease the whole face back to neutral when tracking loses the face. */
 const ALL_EXPRESSIONS = ['blink', 'blinkLeft', 'blinkRight', 'aa', 'ih', 'ee', 'oh', 'ou',
   'happy', 'angry', 'sad', 'surprised', 'relaxed',
+  'lookUp', 'lookDown', 'lookLeft', 'lookRight',
   'eyeBlinkLeft', 'eyeBlinkRight', 'jawOpen', 'mouthSmileLeft', 'mouthSmileRight',
   'mouthFrownLeft', 'mouthFrownRight', 'browDownLeft', 'browDownRight', 'browInnerUp',
   'eyeWideLeft', 'eyeWideRight', 'eyeSquintLeft', 'eyeSquintRight',
@@ -877,6 +982,19 @@ function applyFace(rig, channels, headRot) {
     set('sad', c.frown * 0.6 + c.browUp * 0.35 - c.smile * 0.7, 0.16);
     set('surprised', c.eyeWide * 0.7 + c.browUp * 0.5 + c.jaw * 0.25, 0.16);
     set('relaxed', c.squint * 0.45 + c.smile * 0.25, 0.18);
+    /* ROUND 7 (binding pass) — gaze on eye-boneless rigs: a VRM
+       whose humanoid has no eye bones gives vrm.lookAt nothing
+       to rotate (Draconia declares lookAt type 'bone' and has
+       no eye bones, so the pupil channel was silently inert on
+       it). On such rigs the pupil drives the look* EXPRESSIONS
+       instead — the model's only gaze channel. Rigs WITH eye
+       bones keep the lookAt path below untouched. Pupil
+       convention (same as the lookPos mapping): x > 0 looks
+       right, y > 0 looks down; set() clamps to [0,1]. */
+    if (!rig.bones.has('leftEye') && !rig.bones.has('rightEye') && c.pupil) {
+      set('lookRight', c.pupil.x, 0.09); set('lookLeft', -c.pupil.x, 0.09);
+      set('lookDown', c.pupil.y, 0.09); set('lookUp', -c.pupil.y, 0.09);
+    }
   } else {
     // GLB with ARKit-named morph targets: drive them directly
     set('eyeBlinkLeft', c.blinkL, 0.045); set('eyeBlinkRight', c.blinkR, 0.045);
@@ -1662,11 +1780,42 @@ function updateRootMotion(rig, img, now) {
   const fx = rig.filters.get('rootPos:x', 'root'), fy = rig.filters.get('rootPos:y', 'root'), fz = rig.filters.get('rootPos:z', 'root');
   const dxB = (hm.cx - rootHome.cx) / hm.spine;   // sideways, in body units
   const dyB = (hm.cy - rootHome.cy) / hm.spine;   // down-positive in image space
-  _v.set(
-    rest.x + THREE.MathUtils.clamp(fx.push(-dxB * ROOT_GAIN.x, t), -0.35, 0.35),
-    rest.y + THREE.MathUtils.clamp(fy.push(-dyB * ROOT_GAIN.y, t), -0.45, 0.2),
-    rest.z + THREE.MathUtils.clamp(fz.push((spineRatio - 1) * ROOT_GAIN.z, t), -0.3, 0.4)
+  _off.set(
+    THREE.MathUtils.clamp(fx.push(-dxB * ROOT_GAIN.x, t), -0.35, 0.35),
+    THREE.MathUtils.clamp(fy.push(-dyB * ROOT_GAIN.y, t), -0.45, 0.2),
+    THREE.MathUtils.clamp(fz.push((spineRatio - 1) * ROOT_GAIN.z, t), -0.3, 0.4)
   );
+  /* ROUND 7 — the offset above is a STAGE-space displacement (the
+     space rounds 3–4 calibrated: +z toward the viewer, who stands
+     where the stage camera is), but hipsTargetPos is the hips
+     bone's LOCAL position, so the world result is the offset
+     rotated by the hips PARENT frame — and that frame is NOT the
+     stage frame on every rig. three-vrm's rotateVRM0 puts a
+     Y half-turn in Alicia's (VRM 0.x) parent chain, so her local
+     +z landed as world −z: she walked AWAY from Baqer as he
+     stepped toward the camera (his shell-build test videos show
+     Alicia doing exactly that), while Draconia (VRM 1.0, parent
+     chain unrotated) took the same offset literally and came
+     forward — the two rigs disagreed on BOTH horizontal axes
+     (measured pre-fix, synthetic stream: approach Δz Alicia
+     −0.254 vs Draconia +0.283; sideways Δx +0.096 vs −0.082).
+     Round 6's eulerFlip could not fix this: it conjugates the
+     bones' own rotation frames, while a position lives in the
+     PARENT's frame. The correction is therefore computed from
+     the rig itself, not from the VRM version: express the
+     stage-space offset in the hips parent's frame (inverse of
+     its world quaternion) before adding the rest position.
+     Every rig then produces the SAME world displacement for the
+     same person motion — approach reads +z (toward the viewer)
+     on 0.x, 1.0, GLB and FBX alike — and the solver-space gains,
+     clamps and neutral-return logic keep their calibrated
+     meaning untouched. */
+  const hipsNode = rig.getBone('hips');
+  if (hipsNode && hipsNode.parent) {
+    hipsNode.parent.getWorldQuaternion(_pq).invert();
+    _off.applyQuaternion(_pq);
+  }
+  _v.set(rest.x + _off.x, rest.y + _off.y, rest.z + _off.z);
   if (rig.hipsTargetPos) rig.hipsTargetPos.copy(_v); else rig.hipsTargetPos = _v.clone();
 }
 
@@ -1978,6 +2127,82 @@ function gateAdmit(lm, world, now) {
    landmark frames (__MIRROR.debugPoseFrame): the arm-dropout blockers
    live in this path, and sandbox inference starvation made them
    unmeasurable through real video clips. */
+/* SPINE STAGE (part-by-part program) — torso orientation from
+   shoulder/hip world geometry, measured in the HIP frame (see the
+   injection site in processPoseFrame for the full derivation and
+   the distribution shares). Returns {pitch, yaw, roll} in radians:
+   pitch > 0 = forward bend, yaw > 0 = the person's left shoulder
+   advancing toward the camera (twist relative to the pelvis),
+   roll > 0 = lean toward the person's left (landmark-11 side).
+   Null when the geometry is degenerate (torso too short, an axis
+   collapsed) — the caller then leaves the solve untouched. */
+function torsoAngles(world) {
+  const sx = (world[11].x + world[12].x) / 2, sy = (world[11].y + world[12].y) / 2, sz = (world[11].z + world[12].z) / 2;
+  const hx = (world[23].x + world[24].x) / 2, hy = (world[23].y + world[24].y) / 2, hz = (world[23].z + world[24].z) / 2;
+  const tx = sx - hx, ty = sy - hy, tz = sz - hz;
+  const tLen = Math.hypot(tx, ty, tz);
+  if (!(tLen > 0.1)) return null;
+  const ax = world[23].x - world[24].x, ay = world[23].y - world[24].y, az = world[23].z - world[24].z;
+  const shx = world[11].x - world[12].x, shy = world[11].y - world[12].y, shz = world[11].z - world[12].z;
+  const aLen = Math.hypot(ax, ay, az), sLen = Math.hypot(shx, shy, shz);
+  if (!(aLen > 0.05) || !(sLen > 0.05)) return null;
+  const hhx = ax / aLen, hhy = ay / aLen, hhz = az / aLen;
+  /* F = worldUp x hh with worldUp = (0,-1,0) -> (-hhz, 0, hhx).
+     REAL-FRAME CORRECTION (spine stage, 2026-12-07): as written
+     this F points BEHIND a real person. MediaPipe's world frame
+     puts landmark 23 (the person's LEFT hip) at +x for a person
+     facing the camera (measured on Baqer's real frame body-01.jpg
+     through this app's own landmarker: world[11].x = +0.154,
+     world[12].x = -0.169, nose z = -0.333 toward the camera), so
+     hh points along +x and F = (0,0,+1) — away from the camera,
+     opposite the person's facing. The original derivation was
+     validated against a synthetic person whose left/right were
+     mirrored, where F happened to point the right way; on real
+     landmarks every forward bend read pitch = -0.698 and the
+     character bent BACKWARD (spine suite, real-frame builder:
+     head gain -0.185). The pelvis UP below is hh x F, which is
+     invariant to F's sign paired with the pitch projection, so
+     compute U from this F first, then flip F for the pitch
+     projection only. Roll (projected on hh itself) is untouched. */
+  let fx = -hhz, fz = hhx;
+  const fLen = Math.hypot(fx, fz);
+  if (fLen < 0.2) {
+    /* Hip axis nearly vertical (person lying sideways): the hip
+       frame is undefined — fall back to the camera frame for
+       pitch/roll and report no twist. */
+    return { pitch: Math.atan2(-tz, -ty), yaw: 0, roll: Math.atan2(-tx, -ty) };
+  }
+  fx /= fLen; fz /= fLen;
+  /* Uh = hh x F (the pelvis's up; fy = 0 by construction). */
+  const ux = hhy * fz, uy = hhz * fx - hhx * fz, uz = -hhy * fx;
+  fx = -fx; fz = -fz; // true facing (see the correction note above)
+  const v = tx * ux + ty * uy + tz * uz;
+  const pitch = Math.atan2(tx * fx + tz * fz, v);
+  const roll = Math.atan2(tx * hhx + ty * hhy + tz * hhz, v);
+  /* Yaw: signed angle from the hip axis to the shoulder axis,
+     both projected onto the plane perpendicular to the torso.
+     The raw signed angle reads NEGATIVE for a left-advance twist
+     on real landmarks (same mirrored-derivation artefact as the
+     pitch: spine suite measured -0.611 for a 35-degree left
+     twist), so it is negated to match the documented convention
+     (yaw > 0 = left shoulder advancing). The injection site and
+     the head-fallback correction carry the matching sign flips,
+     verified end-to-end by the spine suite's world checks. */
+  const nx = tx / tLen, ny = ty / tLen, nz = tz / tLen;
+  const dh = ax * nx + ay * ny + az * nz;
+  const phx = ax - dh * nx, phy = ay - dh * ny, phz = az - dh * nz;
+  const ds = shx * nx + shy * ny + shz * nz;
+  const psx = shx - ds * nx, psy = shy - ds * ny, psz = shz - ds * nz;
+  const cx = phy * psz - phz * psy, cy = phz * psx - phx * psz, cz = phx * psy - phy * psx;
+  const yaw = -Math.atan2(cx * nx + cy * ny + cz * nz, phx * psx + phy * psy + phz * psz);
+  return { pitch, yaw, roll };
+}
+/* Distribution multipliers (pre-dampener; landed shares and the
+   anatomy are documented at the injection site). */
+const TORSO_YAW_SPINE = 0.667, TORSO_YAW_CHEST = 1.8;    // landed .30 / .45 of yaw
+const TORSO_ROLL_SPINE = 0.844, TORSO_ROLL_CHEST = 1.2;  // landed .38 / .30 of roll
+let torsoSmooth = null; // {yaw, roll, t} — EMA state for the two new channels
+
 function processPoseFrame(lm, world, now) {
   /* ROUND 6 — head-only mode: pose frames are ignored entirely.
      The body stays at rest (staleness eases it there); only the
@@ -2071,8 +2296,33 @@ function processPoseFrame(lm, world, now) {
        now. Frozen-frame jitter (<=5.5cm spikes) stays under the scaled
        threshold at any cadence because the scale is capped. */
     const cad = Math.min(2.2, Math.max(1, (stepIntervalEMA.pose || 110) / 110));
+    /* SPINE STAGE — the torso also moves by ROTATING in place. A
+       twist (or the rotational part of a lean) displaces the four
+       torso points by barely a centimetre per solve — under the
+       displacement threshold — so a pure displacement test reads a
+       twisting torso as "still", the gate flickers open for single
+       frames, and the median-3 filter bank starves (isolated pushes
+       never move its median): measured on the spine suite, a ramped
+       35-degree twist landed 0.000 rad of yaw. The torso's
+       stillness therefore also reads its ORIENTATION: the
+       geometric torso angles (torsoAngles, from the same world
+       positions — if the positions are truly still, the angles are
+       still too, so the crossed-arms noise mode this hold exists
+       for is unaffected). Per-frame angular motion above 0.03 rad,
+       or a cumulative drift above 0.10 rad from the hold's
+       reference frame (the release check below), counts as moving. */
+    const torsoCur = torsoAngles(world), torsoPrev = torsoAngles(prevW);
+    let torsoAngDelta = 0, torsoAnglesNow = null;
+    if (torsoCur && torsoPrev) {
+      torsoAnglesNow = torsoCur;
+      torsoAngDelta = Math.max(
+        Math.abs(wrapPi(torsoCur.pitch - torsoPrev.pitch)),
+        Math.abs(wrapPi(torsoCur.yaw - torsoPrev.yaw)),
+        Math.abs(wrapPi(torsoCur.roll - torsoPrev.roll)));
+    }
+    trackState.torsoAngDelta = +torsoAngDelta.toFixed(3);
     const rawStill = {
-      torso: d.torso < 0.03 * cad,
+      torso: d.torso < 0.03 * cad && torsoAngDelta < 0.03,
       leftArm: d.leftArm < 0.045 * cad, rightArm: d.rightArm < 0.045 * cad,
       leftLeg: d.leftLeg < 0.045 * cad, rightLeg: d.rightLeg < 0.045 * cad,
     };
@@ -2100,12 +2350,27 @@ function processPoseFrame(lm, world, now) {
         const ref = trackState.stillRef[k];
         if (!ref) {
           trackState.stillRef[k] = LIMB_IDXS[k].map((i) => ({ x: world[i].x, y: world[i].y, z: world[i].z }));
+          /* SPINE STAGE: the torso's reference ORIENTATION rides
+             along with its reference positions (see rawStill). */
+          if (k === 'torso') {
+            if (!trackState.stillRefAng) trackState.stillRefAng = {};
+            trackState.stillRefAng.torso = torsoAnglesNow;
+          }
         } else {
           let mx = 0;
           LIMB_IDXS[k].forEach((wi, j) => { mx = Math.max(mx, Math.hypot(world[wi].x - ref[j].x, world[wi].y - ref[j].y, world[wi].z - ref[j].z)); });
-          if (mx > 0.07) { trackState.stillRun[k] = 0; still[k] = false; trackState.stillRef[k] = null; }
+          let release = mx > 0.07;
+          if (!release && k === 'torso' && torsoAnglesNow && trackState.stillRefAng?.torso) {
+            const ra = trackState.stillRefAng.torso;
+            const da = Math.max(
+              Math.abs(wrapPi(torsoAnglesNow.pitch - ra.pitch)),
+              Math.abs(wrapPi(torsoAnglesNow.yaw - ra.yaw)),
+              Math.abs(wrapPi(torsoAnglesNow.roll - ra.roll)));
+            release = da > 0.10; // a slow twist/lean accumulates angle exactly like a slow raise accumulates metres
+          }
+          if (release) { trackState.stillRun[k] = 0; still[k] = false; trackState.stillRef[k] = null; if (k === 'torso' && trackState.stillRefAng) trackState.stillRefAng.torso = null; }
         }
-      } else trackState.stillRef[k] = null;
+      } else { trackState.stillRef[k] = null; if (k === 'torso' && trackState.stillRefAng) trackState.stillRefAng.torso = null; }
     }
   }
   if (world) trackState.prevWorld = world.map((p) => ({ x: p.x, y: p.y, z: p.z }));
@@ -2148,42 +2413,95 @@ function processPoseFrame(lm, world, now) {
          inaccurate X axis") and Pose.solve returns no Chest key at
          all, so the solved torso could yaw and roll but NEVER hinge
          — measured on Baqer's own video: spine.x was 0.000 in every
-         one of the recorded solves while he moved. The pitch is
-         therefore computed here from the shoulder–hip geometry of
-         the world landmarks: the angle of the torso vector away
-         from straight-up, around the shoulder axis. World landmarks
-         are y-down (head above hips = negative y) and z grows AWAY
-         from the camera (verified against Baqer's reference frames:
-         his nose sits at SMALLER z than his shoulders from the
-         front), so shoulders displaced toward the camera (−z) are
-         a forward bend and read as positive pitch. The value rides
-         the normal torso path — visibility gate, position-stillness
-         hold and the damped springs all apply unchanged.
-         SIGN + SPLIT, measured on the rigs (fix6 bend case): on
-         the reference rig a POSITIVE spine.x euler leans the
-         character BACKWARD (head travels -z), so the injected
-         euler is negative for a forward bend (the VRM 1.0 flip
-         mirrors it back on 1.0 rigs, whose head then travels +z
-         as well). Shares (before applyPose's dampeners
-         0.45 / 0.25): spine 1.0 x pitch, chest 0.8 x pitch —
-         sized so BOTH landed shares clear setTargetRotation's
-         0.12 rad hold radius at a 40-degree bend (spine lands
-         ~0.31 rad, chest ~0.12 rad); at shallow bends the chest
-         share falls under the radius and the spine alone hinges,
-         which reads fine. */
+         one of the recorded solves while he moved. Round 6 computed
+         the pitch here from the shoulder–hip geometry and injected
+         it (spine 1.0 x pitch, chest 0.8 x pitch, before
+         applyPose's dampeners 0.45 / 0.25 — on the reference rig a
+         POSITIVE spine.x euler leans the character BACKWARD, so
+         the injected euler is negative for a forward bend, and the
+         VRM 1.0 flip mirrors it back on 1.0 rigs).
+         SPINE STAGE (part-by-part program, 2026-12-07) — yaw and
+         roll are geometric now too, replacing the last Kalidokit
+         channels. What calcHips returns for spine.y/z is noise BY
+         CONSTRUCTION: rollPitchYaw reads the SHOULDER LINE alone
+         (never relative to the hips), then the values run through
+         discontinuous remaps (y: if >0.5 subtract 2, then +0.5;
+         z: 1-z / -1-z flips at 0) scaled by PI. On Baqer's
+         recorded solves spine.y swings -1.55..+1.20 rad while his
+         torso is still — and the old split wrote half of that
+         noise into the chest (rp.Chest.y = spineYaw * 0.5) with a
+         hard z = 0, so the character twisted on its own and could
+         never side-bend at all. torsoAngles() (above) measures
+         all three angles in the HIP frame instead: pitch/roll are
+         the torso vector's tilt against the pelvis's own axes,
+         yaw is the shoulder axis's rotation against the hip axis
+         around the torso — a whole-body turn reads as zero on all
+         three, and a bend reads fully at any facing (validated in
+         Node against synthetic ground truth: exact reads for
+         bend/side/twist/bend+twist at 0/45/90/180-degree
+         facings; the only cross-talk is the intrinsic Euler
+         coupling of combined bend+side, a property of any
+         3-angle decomposition, not noise).
+         DISTRIBUTION (landed shares of the measured angle, after
+         dampeners 0.45 spine / 0.25 chest / 1.0 upperChest via
+         the couple — no vertebra takes the whole motion):
+           pitch: spine .45 / chest .20 / upperChest .36
+                  (round 6/7 split, UNCHANGED)
+           yaw:   spine .30 / chest .45 / upperChest .25
+                  (axial rotation lives in the thoracic spine;
+                  the lumbar spine barely twists)
+           roll:  spine .38 / chest .30 / upperChest .32
+                  (lateral flexion is lumbar-led)
+         At the spine suite's reference motions the per-joint
+         targets are: 35-degree twist -> .183 / .275 / .153 rad;
+         25-degree side bend -> .166 / .131 / .140 rad — every
+         one above setTargetRotation's 0.12 rad hold radius (the
+         two chest values are the thinnest, ~1.1x the radius:
+         they land because a real bend RAMPS — writes flow the
+         whole time positions move, and the deadband follower
+         settles within ~0.01 rad of the asymptote; a teleporting
+         synthetic frame is the only feed that starves them, and
+         the suite ramps for exactly that reason). The
+         pre-dampener multipliers are TORSO_* in torsoAngles'
+         section; the upperChest couple now takes per-axis
+         shares of rp.Chest ({x .45, y .139, z .267}).
+         SMOOTHING: yaw/roll pass a time-constant EMA (tau
+         0.10 s, from frame timestamps, so phone cadence and
+         sandbox cadence smooth identically) before distribution —
+         world-landmark z jitter across the 0.42 m shoulder line
+         is the one noise source the per-bone filter bank sees too
+         late. Pitch keeps round 6's exact unsmoothed path. All
+         three values ride the normal torso path — visibility
+         gate, position-stillness hold, calibration and the damped
+         springs apply unchanged. */
       if (world && world.length >= 25) {
-        const smx = (world[11].x + world[12].x) / 2, smy = (world[11].y + world[12].y) / 2, smz = (world[11].z + world[12].z) / 2;
-        const hmx = (world[23].x + world[24].x) / 2, hmy = (world[23].y + world[24].y) / 2, hmz = (world[23].z + world[24].z) / 2;
-        const tx = smx - hmx, ty = smy - hmy, tz = smz - hmz;
-        const tLen = Math.hypot(tx, ty, tz);
-        if (tLen > 0.1) {
-          let pitch = Math.atan2(-tz, -ty);
-          pitch = Math.max(-1.0, Math.min(1.0, pitch));
+        const torso = torsoAngles(world);
+        if (torso) {
+          let pitch = Math.max(-1.0, Math.min(1.0, torso.pitch));
           if (Math.abs(pitch) < 0.03) pitch = 0;
-          const spineYaw = rp.Spine ? rp.Spine.y : 0;
-          rp.Spine = { ...(rp.Spine || {}), x: -pitch * 1.0 };
-          rp.Chest = { x: -pitch * 0.8, y: spineYaw * 0.5, z: 0 };
-          if (IS_TEST) window.__MIRROR.lastTorsoPitch = +pitch.toFixed(3);
+          const yawC = Math.max(-0.9, Math.min(0.9, torso.yaw));
+          const rollC = Math.max(-0.7, Math.min(0.7, torso.roll));
+          const nowS = now / 1000;
+          if (!torsoSmooth || !(nowS > torsoSmooth.t) || nowS - torsoSmooth.t > 0.5) {
+            torsoSmooth = { yaw: yawC, roll: rollC, t: nowS };
+          } else {
+            const k = 1 - Math.exp(-(nowS - torsoSmooth.t) / 0.10);
+            torsoSmooth.yaw += wrapPi(yawC - torsoSmooth.yaw) * k;
+            torsoSmooth.roll += wrapPi(rollC - torsoSmooth.roll) * k;
+            torsoSmooth.t = nowS;
+          }
+          let sy = torsoSmooth.yaw, sr = torsoSmooth.roll;
+          if (Math.abs(sy) < 0.04) sy = 0;
+          if (Math.abs(sr) < 0.04) sr = 0;
+          /* y signs flipped with torsoAngles' real-frame yaw
+             correction (see torsoAngles): the bone-space values a
+             given twist produces are unchanged. */
+          rp.Spine = { x: -pitch * 1.0, y: -sy * TORSO_YAW_SPINE, z: sr * TORSO_ROLL_SPINE };
+          rp.Chest = { x: -pitch * 0.8, y: -sy * TORSO_YAW_CHEST, z: sr * TORSO_ROLL_CHEST };
+          if (IS_TEST) {
+            window.__MIRROR.lastTorsoPitch = +pitch.toFixed(3);
+            window.__MIRROR.lastTorso = { pitch: +pitch.toFixed(3), yaw: +sy.toFixed(3), roll: +sr.toFixed(3) };
+          }
         }
       }
       /* ROUND 6 — the stillness hold's settle window. Measured
@@ -2228,21 +2546,42 @@ function processPoseFrame(lm, world, now) {
                 Math.abs((cur.z || 0) - (prev.z || 0)));
               stable = d < 0.03;
             }
+            /* LEGS STAGE (2026-12-08) — far-solve override: the
+               window below required a STABLE solve (<0.03 rad
+               frame-to-frame) AND a stillness run of <=30 frames.
+               A slow limb raise after a long still period fails
+               both at once: the ramp's solve moves ~0.09 rad per
+               frame (not stable) while the limb's landmark
+               displacement stays under the stillness threshold
+               (counted still, and the run grows past 30 during
+               the preceding idle + ramp). Measured on Draconia
+               (probe-legs4): the leg solve ramped 0 -> 0.94 rad
+               and held, yet the effective gate stayed closed on
+               20 of 22 frames and the filtered write never passed
+               -0.05 rad — the leg simply never rose. A solve that
+               sits >0.25 rad from the accepted euler is a genuine
+               motion in progress, not jitter, so distance alone
+               opens the window; the per-write deadband and cap in
+               setTargetRotation still prevent any snap. The
+               original stable + <=30-frames path is unchanged for
+               the small distances it was built for. */
+            const heldFar = () => {
+              const held = rig.heldEulers.get(primBone[limb]);
+              if (!held || !cur) return 0;
+              return Math.max(
+                Math.abs(held[0] - (cur.x || 0) * (ef ? ef.x : 1)),
+                Math.abs(held[1] - (cur.y || 0) * (ef ? ef.y : 1)),
+                Math.abs(held[2] - (cur.z || 0) * (ef ? ef.z : 1)));
+            };
             if (stable) {
               if (limb === 'torso') {
                 if ((trackState.stillRun[limb] || 0) <= 2) open = true;
               } else if ((trackState.stillRun[limb] || 0) <= 30) {
                 const held = rig.heldEulers.get(primBone[limb]);
                 if (!held) open = true;
-                else {
-                  const d = Math.max(
-                    Math.abs(held[0] - (cur.x || 0) * (ef ? ef.x : 1)),
-                    Math.abs(held[1] - (cur.y || 0) * (ef ? ef.y : 1)),
-                    Math.abs(held[2] - (cur.z || 0) * (ef ? ef.z : 1)));
-                  if (d > 0.08) open = true;
-                }
-              }
-            }
+                else if (heldFar() > 0.08) open = true;
+              } else if (heldFar() > 0.25) open = true;
+            } else if (limb !== 'torso' && heldFar() > 0.25) open = true;
           }
           settled[k] = open;
         }
@@ -2271,6 +2610,7 @@ function processPoseFrame(lm, world, now) {
            needing video timestamps. */
         L.push({
           t: Math.round(now), lua: rp.LeftUpperArm, rua: rp.RightUpperArm, hipsPos: rp.Hips?.position || null,
+          lul: rp.LeftUpperLeg || null, rul: rp.RightUpperLeg || null, lll: rp.LeftLowerLeg || null, rll: rp.RightLowerLeg || null,
           imgArm: { l: +(lm[15].y - lm[11].y).toFixed(3), r: +(lm[16].y - lm[12].y).toFixed(3) },
           wArm: { l: +(world[15].y - world[11].y).toFixed(3), r: +(world[16].y - world[12].y).toFixed(3) },
           spine: rp.Spine || null,
@@ -2304,8 +2644,35 @@ function processPoseFrame(lm, world, now) {
            swings −x, its head.x grows when the nose dives), so the
            fallback turns the head the SAME way the face solve
            would — no visible flip when the face takes over. */
-        let hyaw = Math.max(-0.7, Math.min(0.7, Math.atan2(-fdx, -fdz)));
-        let hpitch = Math.max(-0.55, Math.min(0.55, Math.atan2(fdy, -fdz)));
+        let hyawRaw = Math.atan2(-fdx, -fdz);
+        let hpitchRaw = Math.atan2(fdy, -fdz);
+        /* SPINE STAGE — the fallback reads the head's orientation
+           in WORLD space, but the neck/head bones are LOCAL to the
+           spine chain: writing the world reading on top of a bent
+           or twisted chain double-counts the torso (measured: a
+           rigid 40-degree bend raised the fallback pitch by
+           exactly the bend angle, +0.698, so the head counter-
+           rotated and its world position never travelled forward).
+           Express the head RELATIVE to the torso instead. The
+           raw readings are world-frame: hpitchRaw depends only
+           on the nose offset's (y,z), so a rigid forward bend
+           raises it exactly 1:1 with torsoAngles' (real-frame)
+           pitch; hyawRaw reads +0.611 for a rigid 35-degree
+           left twist, exactly torsoAngles' yaw — so BOTH torso
+           terms are subtracted. (The yaw sign flipped together
+           with torsoAngles' real-frame yaw correction; the
+           pitch subtraction is unchanged from the first spine
+           draft, whose mirrored validation frame happened to
+           agree on pitch while the real frame did not — the
+           pre-correction code would have double-counted pitch
+           on real phones.) With the torso upright the
+           correction is zero and the round-6 behaviour is
+           untouched; a head turn relative to the torso reads
+           exactly as before. */
+        const taFb = torsoAngles(world);
+        if (taFb) { hpitchRaw -= taFb.pitch; hyawRaw -= taFb.yaw; }
+        let hyaw = Math.max(-0.7, Math.min(0.7, hyawRaw));
+        let hpitch = Math.max(-0.55, Math.min(0.55, hpitchRaw));
         if (Math.abs(hyaw) < 0.05) hyaw = 0;
         if (Math.abs(hpitch) < 0.05) hpitch = 0;
         const last = trackState.headFbLast;
@@ -3108,6 +3475,7 @@ function beginRunning() {
   window.__MIRROR.state = 'running';
   window.__MIRROR.ready = true;
   overlay.classList.add('hidden');
+  syncStartFooter(); // round 7: tracking is live — the footer start offer goes away
   setStatus('الكاميرا شغّالة — قرّب بوجهك وجسمك للكاميرا');
 }
 
@@ -3143,6 +3511,7 @@ async function startFlow(compat) {
     $('btnStart').textContent = 'إعادة المحاولة';
     $('btnStart').disabled = false;
     if (btns) btns.hidden = false;
+    syncStartFooter(); // round 7: if the overlay was already dismissed by a load, the retry lives in the footer
   } finally { startInFlight = false; }
 }
 $('btnStart').addEventListener('click', () => startFlow(compatMode));
@@ -3150,13 +3519,93 @@ $('btnCompat').addEventListener('click', () => startFlow(true));
 $('btnDiagRetry').addEventListener('click', () => startFlow(compatMode));
 
 const fileInput = $('fileChar');
+/* ROUND 7 — footer «ابدأ التتبع»: visible exactly while a loaded
+   character is on stage but the camera has not been started yet
+   (the state the load-from-start-screen fix below creates). */
+const btnStartFooter = $('btnStartFooter');
+function syncStartFooter() {
+  if (!btnStartFooter) return;
+  btnStartFooter.hidden = running || !overlay.classList.contains('hidden');
+}
+if (btnStartFooter) btnStartFooter.addEventListener('click', () => { btnStartFooter.hidden = true; startFlow(compatMode); });
 async function pickCharacter(file) {
-  try { await loadCharacterFile(file); }
+  let rig = null;
+  try { rig = await loadCharacterFile(file); }
   catch (e) {
     console.error(e);
-    if (e && e.code) setStatus(e.message); // specific cause (ZIP library / corrupt zip) beats the generic text
-    else setStatus('⚠️ ما قدرنا نقرا هالملف — تأكد إنه VRM أو GLB أو FBX أو ZIP صالح');
+    const msg = (e && e.code) ? e.message // specific cause (ZIP library / corrupt zip) beats the generic text
+      : '⚠️ ما قدرنا نقرا هالملف — تأكد إنه VRM أو GLB أو FBX أو ZIP صالح';
+    setStatus(msg);
+    /* Round 7: pre-start, the status line sits UNDER the start
+       overlay — repeat the verdict on the overlay card itself,
+       where the user is actually looking. */
+    if (!running) setProgress(msg);
+    return;
   }
+  /* ROUND 7 — «ماكدر اصدر ملف بدوني» (Baqer's shell-build test):
+     the load path itself never depended on the human gate or the
+     camera — loadCharacterFile installs the rig with both off.
+     What depended on camera start was SEEING it: the start
+     overlay (fixed, z-20) covers the stage, the status line and
+     the footer controls, and only beginRunning() — i.e. a live
+     camera — ever dismissed it. A file picked from the start
+     screen therefore loaded invisibly behind the overlay: no
+     character, no message, until Baqer started the camera and
+     stood in front of it. A successful pick now dismisses the
+     overlay itself and offers tracking start in the footer, so
+     loading works fully on its own: start screen, camera off,
+     nobody in frame. A handled failure (bad ZIP…) mirrors its
+     message onto the overlay card instead of the hidden status
+     line. The default boot load does NOT pass through here, so
+     the start screen still greets a fresh launch unchanged. */
+  if (rig) afterUserLoad();
+  else if (!running) setProgress(window.__MIRROR.lastLoadStatus || '⚠️ ما قدرنا نقرا هالملف');
+}
+/* Shared by file picks and built-in picks: a character the USER
+   chose, loaded before the camera starts, dismisses the start
+   overlay so it is visible immediately (round 7 load fix) and
+   offers tracking start in the footer. */
+function afterUserLoad() {
+  if (running) return;
+  overlay.classList.add('hidden');
+  syncStartFooter();
+  setStatus('تم تحميل الشخصية ✔ — لما تريد التتبع، اضغط «▶ ابدأ التتبع» بالأسفل');
+}
+/* ROUND 7 (Baqer's order, 2026-12-07 ~21:17) — built-in
+   characters: models that ship INSIDE the app, selectable from
+   the picker next to «تحميل شخصية» (which keeps loading the
+   user's own files). Draconia is Baqer's own model file,
+   bundled at his order so it is bound to him with the full rig
+   (see the binding pass in applyPose/applyFace) without any
+   file picking. The APK workflow copies app/assets into www,
+   so both files land inside the APK. */
+const BUILTIN_CHARACTERS = [
+  { id: 'alicia', label: 'أليشيا (الافتراضية)', path: 'assets/avatars/alicia.vrm' },
+  { id: 'draconia', label: 'دراكونيا (Draconia)', path: 'assets/avatars/draconia.vrm' },
+];
+async function pickBuiltin(path) {
+  let rig = null;
+  try { rig = await loadCharacter(path, path); }
+  catch (e) {
+    console.error(e);
+    const msg = '⚠️ ما قدرنا نحمّل هالشخصية الجاهزة';
+    setStatus(msg);
+    if (!running) setProgress(msg);
+    return;
+  }
+  if (rig) afterUserLoad();
+}
+const charPickers = [...document.querySelectorAll('.charPicker')];
+for (const sel of charPickers) {
+  for (const b of BUILTIN_CHARACTERS) {
+    const o = document.createElement('option');
+    o.value = b.path; o.textContent = b.label;
+    sel.appendChild(o);
+  }
+  sel.addEventListener('change', () => {
+    for (const s of charPickers) s.value = sel.value;
+    if (sel.value) pickBuiltin(sel.value);
+  });
 }
 fileInput.addEventListener('change', () => { if (fileInput.files[0]) pickCharacter(fileInput.files[0]); fileInput.value = ''; });
 $('btnLoadChar').addEventListener('click', () => fileInput.click());
@@ -3212,6 +3661,19 @@ $('btnResetPose').addEventListener('click', () => {
 if (IS_TEST) {
   window.__MIRROR.loadCharacterFile = loadCharacterFile;
   window.__MIRROR.extractFromZip = extractFromZip;
+  /* Round 7 (binding pass): drive applyFace directly with
+     synthetic channels so expression coverage — including the
+     pupil -> look* gaze expressions — is measurable without
+     depending on Kalidokit's pupil estimator, and read back the
+     rig's bone inventory + expression weights for the coverage
+     table (tests/run-fix7-coverage.js). */
+  window.__MIRROR.debugFaceChannels = (channels, headRot) => { if (currentRig) applyFace(currentRig, channels, headRot || null); };
+  window.__MIRROR.boneNames = () => (currentRig ? [...currentRig.bones.keys()] : []);
+  window.__MIRROR.getExpr = (name) => {
+    if (!currentRig) return null;
+    const v = currentRig.vrm?.expressionManager?.getValue(name);
+    return (typeof v === 'number') ? +v.toFixed(3) : (currentRig.exprCurrent.get(name) ?? null);
+  };
   /* Fix-round-3: deterministic solve injection — feed applyPose /
      applyHands synthetic Kalidokit-shaped results so calibration,
      gain staging and step response can be measured without depending
@@ -3368,6 +3830,22 @@ if (IS_TEST) {
     d.divideScalar(len);
     return [+d.x.toFixed(3), +d.y.toFixed(3), +d.z.toFixed(3)];
   };
+  /* Spine-stage round (hair stage): world position of ANY node
+     in the character's scene graph by name — the spring-bone
+     joints (hair, ribbons, skirt chains) are not humanoid bones,
+     so the bone getters cannot see them; the spring-bone probe
+     needs to watch a joint's world position while the body moves
+     to prove the physics actually simulates. Test-only, like
+     every getter in this block. */
+  window.__MIRROR.getNodeWorldPos = (name) => {
+    if (!currentRig?.root) return null;
+    let found = null;
+    currentRig.root.traverse((o) => { if (!found && o.name === name) found = o; });
+    if (!found) return null;
+    const p = new THREE.Vector3();
+    found.getWorldPosition(p);
+    return [+p.x.toFixed(4), +p.y.toFixed(4), +p.z.toFixed(4)];
+  };
 }
 
 /* boot: default character + render loop; test mode auto-starts */
@@ -3394,7 +3872,11 @@ if (IS_TEST) {
     /* Round 5 test hook: ?compat=1 boots straight into
        compatibility mode so the CPU-only path is exercised. */
     if (TEST.get('compat') === '1') { compatMode = true; window.__MIRROR.compatMode = true; }
-    try {
+    if (TEST.get('noautostart') === '1') {
+      /* Round 7 test hook: stay on the start screen — no camera,
+         no tracking — so the pre-start character-load path can be
+         exercised exactly as a user meets it (fix7 «load» case). */
+    } else try {
       if (TEST.get('video')) await startWithVideoFile(TEST.get('video'));
       else await startWithCamera();
       window.__MIRROR.state = 'running';
