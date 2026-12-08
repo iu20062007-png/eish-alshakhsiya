@@ -16,8 +16,12 @@
    Fix round 7 (cache v11): app.js + both HTML entries changed
    (root-motion frame conversion, load-from-start-screen, the
    character picker, the full-rig binding pass) and the built-in
-   draconia.vrm joins the shell list next to alicia.vrm. */
-const CACHE_NAME = 'eish-alshakhsiya-v11';
+   draconia.vrm joins the shell list next to alicia.vrm.
+   Fix round 8 (cache v12): app.js only — the «الكاميرا» button
+   now starts the camera (it only toggled an empty preview
+   before), start failures name their reason on the status line,
+   and a stream that fails its first frame is released. */
+const CACHE_NAME = 'eish-alshakhsiya-v12';
 
 const APP_SHELL = [
   './',
