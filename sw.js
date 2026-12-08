@@ -12,8 +12,12 @@
    APK shell rebuild (cache v10): the APK entry index-apk.html +
    its single classic bundle js/app.bundle.js join the shell
    list; install settles per file, so on the plain web build a
-   missing bundle entry can never break the install. */
-const CACHE_NAME = 'eish-alshakhsiya-v10';
+   missing bundle entry can never break the install.
+   Fix round 7 (cache v11): app.js + both HTML entries changed
+   (root-motion frame conversion, load-from-start-screen, the
+   character picker, the full-rig binding pass) and the built-in
+   draconia.vrm joins the shell list next to alicia.vrm. */
+const CACHE_NAME = 'eish-alshakhsiya-v11';
 
 const APP_SHELL = [
   './',
@@ -26,6 +30,7 @@ const APP_SHELL = [
   './icons/icon-192.png',
   './icons/icon-512.png',
   './assets/avatars/alicia.vrm',
+  './assets/avatars/draconia.vrm',
   './assets/avatars/CHARACTERS.md'
 ];
 
