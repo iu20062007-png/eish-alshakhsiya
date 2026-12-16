@@ -106,6 +106,7 @@ const AIS=[
  {id:'najm',name:'نجم',persona:'أنت نجم، ذكاء صناعي صريح يحب التخطيط والأفكار. تتكلم عراقي بسيط وباختصار مثل الشات.'},
  {id:'hakeem',name:'حكيم',persona:'أنت حكيم، ذكاء صناعي هادئ ودقيق، تراجع الكود والأخطاء بعناية. تتكلم عراقي بسيط وباختصار.'}
 ];
+const PRESIDENT_EMAIL='iu2377526@gmail.com';
 let customAIs=JSON.parse(localStorage.getItem('customAIs')||'[]');
 const allAIs=()=>AIS.concat(customAIs);
 const findAI=id=>allAIs().find(x=>x.id===id);
@@ -124,13 +125,13 @@ $('authBtn').onclick=async()=>{
   const h=await hash(email+':'+pass);
   if(mode==='reg'){
     if(users[email]){$('authErr').textContent='هذا البريد مسجل، سجل دخول';return}
-    users[email]={name:$('name').value.trim()||email.split('@')[0],h,id:uid(),admin:Object.keys(users).length===0};
+    users[email]={name:$('name').value.trim()||email.split('@')[0],h,id:uid(),admin:email===PRESIDENT_EMAIL||Object.keys(users).length===0};
     localStorage.setItem('roomsUsers',JSON.stringify(users));
   }else{
     if(!users[email]||users[email].h!==h){$('authErr').textContent='البريد أو كلمة السر غلط';return}
   }
   if(!Object.values(users).some(u=>u.admin)){users[Object.keys(users)[0]].admin=true;localStorage.setItem('roomsUsers',JSON.stringify(users))}
-  me={email,name:users[email].name,id:users[email].id,admin:!!users[email].admin};
+  me={email,name:users[email].name,id:users[email].id,admin:email===PRESIDENT_EMAIL||!!users[email].admin,president:email===PRESIDENT_EMAIL};
   localStorage.setItem('roomsMe',JSON.stringify(me));
   enterLobby();
 };
@@ -143,8 +144,8 @@ function rememberRoom(code,name,secret,owner){
   saveMyRooms(l);
 }
 function renderLobby(){
-  $('whoami').textContent=me.name+(me.admin?' 👑 مسؤول الموقع':'');
-  $('adminPanel').innerHTML=me.admin?'<div class="file">👑 <b>أنت مسؤول الموقع</b><div class="muted">تكدر تفتح كروبات بلا حد، وتدير كروباتك: إعادة تسمية، حذف، إدارة الأعضاء والذكاءات داخل كل كروب.</div></div>':'';
+  $('whoami').textContent=me.name+(me.president?' 👑 رئيس الموقع':me.admin?' 👑 مسؤول الموقع':'');
+  $('adminPanel').innerHTML=me.admin?'<div class="file">👑 <b>'+(me.president?'أنت رئيس الموقع':'أنت مسؤول الموقع')+'</b><div class="muted">تكدر تفتح كروبات بلا حد، وتدير كروباتك: إعادة تسمية، حذف، إدارة الأعضاء والذكاءات داخل كل كروب.</div></div>':'';
   const l=myRooms();
   $('myRooms').innerHTML=l.length?l.map(r=>'<div class="file"><b>'+(r.secret?'🔒 ':'')+esc(r.name)+'</b> <span class="muted">كود: '+r.code+(r.owner?' — أنت المالك':'')+'</span>'+
     '<div class="row"><button class="small" onclick="openRoom(\''+r.code+'\',\''+esc(r.name).replace(/'/g,"")+'\','+(r.owner?'true':'false')+')">فتح الكروب</button>'+
@@ -174,7 +175,7 @@ function enterLobby(){
   if(q)$('joinCode').value=q.toUpperCase();
 }
 $('logout').onclick=()=>{localStorage.removeItem('roomsMe');location.href=location.pathname};
-try{const s=localStorage.getItem('roomsMe');if(s){me=JSON.parse(s);enterLobby()}}catch(e){}
+try{const s=localStorage.getItem('roomsMe');if(s){me=JSON.parse(s);if(me.email===PRESIDENT_EMAIL){me.admin=true;me.president=true}enterLobby()}}catch(e){}
 
 // ---- rooms over public MQTT broker (realtime, code = secret) ----
 function makeCode(){const c='ABCDEFGHJKMNPQRSTUVWXYZ23456789';return Array.from({length:8},()=>c[Math.floor(Math.random()*c.length)]).join('')}
@@ -251,7 +252,7 @@ function renderMsgs(){
 }
 function renderMembers(){
   const humans=Object.values(members).filter(m=>Date.now()-m.ts<60000);
-  let h='<button class="small ghost" onclick="backToLobby()">⬅ كروباتي</button><b>'+esc(room.name)+'</b><span class="chip">كود: '+room.code+'</span>'+(me.admin?'<span class="chip">👑 مسؤول الموقع</span>':'')+((me.admin||room.isOwner)?'<button class="small ghost" onclick="renameRoom(\''+room.code+'\')">✏️ اسم الكروب</button>':'');
+  let h='<button class="small ghost" onclick="backToLobby()">⬅ كروباتي</button><b>'+esc(room.name)+'</b><span class="chip">كود: '+room.code+'</span>'+(me.president?'<span class="chip">👑 رئيس الموقع</span>':me.admin?'<span class="chip">👑 مسؤول الموقع</span>':'')+((me.admin||room.isOwner)?'<button class="small ghost" onclick="renameRoom(\''+room.code+'\')">✏️ اسم الكروب</button>':'');
   h+=humans.map(m=>'<span class="chip">👤 '+esc(m.name)+((me.admin||room.isOwner)&&m.id!==me.id?' <a href="#" onclick="kickMember(\''+m.id+'\');return false">✕</a>':'')+'</span>').join('');
   h+=roomAIs.map(id=>{const a=findAI(id);return a?'<span class="chip ai">🤖 '+esc(a.name)+((me.admin||room.isOwner)?' <a href="#" onclick="removeAI(\''+a.id+'\');return false">✕</a>':'')+'</span>':''}).join('');
   h+=allAIs().filter(a=>!roomAIs.includes(a.id)).map(a=>'<button class="small ghost" onclick="addAI(\''+a.id+'\')">+ ضيف '+esc(a.name)+'</button>').join('');
@@ -297,7 +298,7 @@ async function askAI(a,extra){
   }
   try{
     const w=await fetch('https://miraculous-ai.x986441.workers.dev/chat',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({messages:[{role:'user',content:prompt}]})});
+      body:JSON.stringify({messages:[{role:'system',content:a.persona},{role:'user',content:prompt}]})});
     if(w.ok){const j=await w.json();if(j.reply)return j.reply.trim()}
   }catch(e){}
   for(let i=0;i<3;i++){
