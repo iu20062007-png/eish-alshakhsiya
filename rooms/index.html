@@ -109,21 +109,18 @@ a{color:#53bdeb}
   </div>
   <div id="composer">
     <button id="togglePanel" class="ghost">📁</button>
-    <textarea id="text" rows="1" placeholder="اكتب رسالة... (@ليدي حتى ترد)"></textarea>
+    <textarea id="text" rows="1" placeholder="اكتب رسالة..."></textarea>
     <button id="send">إرسال</button>
   </div>
 </div>
 
 <script>
 const $=id=>document.getElementById(id);
-const AIS=[
- {id:'lady',name:'ليدي',persona:'أنت ليدي، مساعدة ذكية مرحة تتكلم عراقي بسيط. تردين باختصار مثل الشات، وتساعدين بمراجعة الملفات والأخطاء.'},
- {id:'najm',name:'نجم',persona:'أنت نجم، ذكاء صناعي صريح يحب التخطيط والأفكار. تتكلم عراقي بسيط وباختصار مثل الشات.'},
- {id:'hakeem',name:'حكيم',persona:'أنت حكيم، ذكاء صناعي هادئ ودقيق، تراجع الكود والأخطاء بعناية. تتكلم عراقي بسيط وباختصار.'}
-];
+const LEGACY_AI_IDS=['lady','najm','hakeem'];
+const cleanRoomAIs=list=>(Array.isArray(list)?list:[]).filter(id=>!LEGACY_AI_IDS.includes(id));
 const PRESIDENT_EMAIL='iu2377526@gmail.com';
 let customAIs=JSON.parse(localStorage.getItem('customAIs')||'[]');
-const allAIs=()=>AIS.concat(customAIs);
+const allAIs=()=>customAIs.slice();
 const findAI=id=>allAIs().find(x=>x.id===id);
 let me=null,room=null,client=null,members={},roomAIs=[],msgs=[],files={},versions=[],autoAI=false,mode='login';
 const uid=()=>Math.random().toString(36).slice(2,10);
@@ -214,7 +211,7 @@ function openRoom(code,name,isOwner){
   msgs=JSON.parse(localStorage.getItem('roomMsgs-'+code)||'[]');
   files=JSON.parse(localStorage.getItem('roomFiles-'+code)||'{}');
   versions=JSON.parse(localStorage.getItem('roomVers-'+code)||'[]');
-  roomAIs=JSON.parse(localStorage.getItem('roomAIs-'+code)||'[]');
+  roomAIs=cleanRoomAIs(JSON.parse(localStorage.getItem('roomAIs-'+code)||'[]'));localStorage.setItem('roomAIs-'+code,JSON.stringify(roomAIs));
   renderMsgs();renderFiles();renderMembers();renderVersions();renderCustom();renderInvite();
   sysMsg('دخلت غرفة «'+name+'» — الكود: '+code+' — الرابط: '+location.href);
   connectBroker(0);
@@ -238,7 +235,7 @@ function connectBroker(i){
     else if(t.endsWith('/file')){files[d.id]=d;saveFiles();renderFiles()}
     else if(t.endsWith('/chunk')){recvChunk(d)}
     else if(t.endsWith('/doc')){versions.push(d);saveVers();renderVersions();sysMsg('✏️ '+d.by+' حفظ نسخة من «'+d.name+'» — '+d.note)}
-    else if(t.endsWith('/ai')){roomAIs=d.list;localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));renderMembers()}
+    else if(t.endsWith('/ai')){roomAIs=cleanRoomAIs(d.list);localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));renderMembers()}
     else if(t.endsWith('/sync')){
       if(d.type==='rename'){room.name=d.name;rememberRoom(room.code,d.name,false,room.isOwner);renderMembers()}else if(d.type==='hello'&&d.from!==me.id){
         const syncFiles={};Object.values(files).forEach(f=>{syncFiles[f.id]=(f.data&&f.data.length<400000)?f:Object.assign({},f,{data:undefined,pending:f.link?undefined:true})});
@@ -248,7 +245,7 @@ function connectBroker(i){
         d.msgs.forEach(m=>addMsg(m,false,true));
         Object.assign(files,d.files||{});saveFiles();renderFiles();
         (d.versions||[]).forEach(v=>{if(!versions.find(x=>x.id===v.id))versions.push(v)});saveVers();renderVersions();
-        if(d.roomAIs&&d.roomAIs.length){roomAIs=d.roomAIs;renderMembers()}
+        if(d.roomAIs&&d.roomAIs.length){roomAIs=cleanRoomAIs(d.roomAIs);localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));renderMembers()}
       }
     }
   });
@@ -465,8 +462,8 @@ window.reviewFile=async id=>{
   const d=files[id];await reviewContent(d.name,fileText(d));
 };
 async function reviewContent(name,content){
-  if(!roomAIs.length){alert('ضيف ذكاء للغرفة أولاً من فوق');return}
-  const a=findAI(roomAIs[0]);
+  const a=allAIs().find(x=>roomAIs.includes(x.id));
+  if(!a){alert('ضيف ذكاءك للغرفة أولاً من خيار «أضف ذكاءك»');return}
   sysMsg('🤖 '+a.name+' دا يراجع «'+name+'»...');
   try{
     const reply=await askAI(a,'راجع هذا الملف واكتب الأخطاء والمشاكل والاقتراحات بنقاط قصيرة واضحة. إذا ما بيه أخطاء كول إنه سليم.\nاسم الملف: '+name+'\nمحتوى الملف:\n'+content.slice(0,6000));
