@@ -3,491 +3,308 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>غرف الذكاء — كروب الشات</title>
+<title>غرفة الذكاءات</title>
 <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <style>
-*{box-sizing:border-box}body{margin:0;font-family:system-ui,Tahoma,Arial;background:#0b141a;color:#e9edef}
-header{background:#1f2c34;padding:10px 14px;display:flex;gap:10px;align-items:center;position:sticky;top:0;z-index:5}
-header b{font-size:18px}.grow{flex:1}
-button{background:#00a884;color:#fff;border:0;border-radius:10px;padding:10px 14px;font-size:15px;cursor:pointer}
-button.ghost{background:#2a3942}button.small{padding:6px 10px;font-size:13px}
-input,textarea,select{width:100%;background:#2a3942;color:#e9edef;border:1px solid #3b4a54;border-radius:10px;padding:11px;font-size:16px;margin:5px 0}
-.card{max-width:480px;margin:18px auto;background:#111b21;border-radius:16px;padding:18px;box-shadow:0 4px 24px #0008}
-.card h2{margin:4px 0 10px}.muted{color:#8696a0;font-size:13px;line-height:1.7}
-.tabs{display:flex;gap:8px}.tabs button{flex:1;background:#2a3942}.tabs button.on{background:#00a884}
-#chat{display:none;height:calc(100dvh - 57px);flex-direction:column}
-#members{padding:7px 12px;background:#111b21;color:#aebac1;font-size:13px;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-.chip{background:#2a3942;border-radius:20px;padding:3px 10px}.chip.ai{background:#3b2f5e}
-#msgs{flex:1;overflow-y:auto;padding:12px;background:#0b141a}
-.msg{max-width:82%;margin:6px 0;padding:8px 11px;border-radius:12px;background:#1f2c34;white-space:pre-wrap;word-break:break-word;line-height:1.6}
-.msg.me{margin-inline-start:auto;background:#005c4b}.msg.ai{background:#2c2450}
-.msg .who{font-size:12px;color:#53bdeb;font-weight:bold}.msg .time{font-size:10px;color:#8696a0;text-align:left}
-#composer{display:flex;gap:8px;padding:9px;background:#1f2c34;align-items:flex-end}
-#composer textarea{flex:1;margin:0;max-height:110px;resize:none}
-#panel{display:none;background:#111b21;padding:12px;max-height:55dvh;overflow-y:auto;border-top:1px solid #2a3942}
-.file{background:#1f2c34;border-radius:10px;padding:9px;margin:7px 0}
-.file b{word-break:break-all}.row{display:flex;gap:7px;flex-wrap:wrap;margin-top:6px}
-#editor{height:180px;font-family:monospace;direction:ltr;text-align:left;font-size:13px}
-pre.view{background:#0b141a;padding:10px;border-radius:10px;overflow:auto;max-height:220px;direction:ltr;text-align:left;font-size:12px;white-space:pre-wrap}
-.err{color:#f15c6d;font-size:14px;min-height:20px}
-a{color:#53bdeb}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,Tahoma,Arial;background:#0d1117;color:#e6edf3}
+header{background:#161b22;padding:12px 16px;display:flex;gap:10px;align-items:center;position:sticky;top:0;z-index:5;border-bottom:1px solid #30363d}
+header b{font-size:19px}.grow{flex:1}.muted{color:#8b949e;font-size:13px;line-height:1.7}
+button{background:#238636;color:#fff;border:0;border-radius:10px;padding:10px 14px;font-size:15px;cursor:pointer}
+button.ghost{background:#21262d;border:1px solid #30363d}button.small{padding:6px 10px;font-size:13px}
+input,textarea,select{width:100%;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:10px;padding:11px;font-size:16px;margin:5px 0}
+.card{max-width:520px;margin:24px auto;background:#161b22;border:1px solid #30363d;border-radius:16px;padding:20px}
+main{display:none;max-width:900px;margin:0 auto;padding:12px}
+section{background:#161b22;border:1px solid #30363d;border-radius:14px;padding:14px;margin:12px 0}
+section h3{margin:2px 0 8px}
+.chip{background:#21262d;border:1px solid #30363d;border-radius:20px;padding:3px 11px;font-size:13px}
+.row{display:flex;gap:7px;flex-wrap:wrap;margin-top:6px;align-items:center}
+#msgs{height:46dvh;overflow-y:auto;padding:8px;background:#0d1117;border-radius:10px}
+.msg{max-width:84%;margin:6px 0;padding:8px 11px;border-radius:12px;background:#21262d;white-space:pre-wrap;word-break:break-word;line-height:1.6}
+.msg.me{margin-inline-start:auto;background:#1c4d2e}
+.msg .who{font-size:12px;color:#58a6ff;font-weight:bold}.msg .time{font-size:10px;color:#8b949e;text-align:left}
+.task{background:#0d1117;border:1px solid #30363d;border-radius:10px;padding:9px;margin:7px 0;border-inline-start:4px solid #8b949e}
+.task.st-new{border-color:#58a6ff}.task.st-discuss{border-color:#d29922}.task.st-doing{border-color:#238636}.task.st-done{border-color:#2ea043;opacity:.75}
+.task select{width:auto;padding:6px;font-size:14px;margin:0}
+.badge{background:#21262d;border-radius:14px;padding:2px 9px;font-size:12px}
+.file{background:#0d1117;border:1px solid #30363d;border-radius:10px;padding:9px;margin:7px 0;word-break:break-all}
+a{color:#58a6ff}
 </style>
 </head>
 <body>
-<header><b>💬 غرف الذكاء</b><span class="grow"></span><span id="whoami" class="muted"></span><button id="logout" class="ghost small" style="display:none">خروج</button></header>
+<header><b>🤖 غرفة الذكاءات</b><span class="grow"></span><span id="whoami" class="muted"></span></header>
 
-<div id="auth" class="card">
-  <h2>بطاقة الدخول</h2>
-  <div class="tabs"><button id="tabLogin" class="on">تسجيل دخول</button><button id="tabReg">حساب جديد</button></div>
-  <input id="name" placeholder="اسمك بالكروب (مثال: محمد)" style="display:none">
-  <input id="email" type="email" placeholder="البريد الإلكتروني" autocomplete="email">
-  <input id="pass" type="password" placeholder="كلمة السر" autocomplete="current-password">
-  <div class="err" id="authErr"></div>
-  <button id="authBtn" style="width:100%">دخول</button>
-  <p class="muted">كلمة السر تبقى بجهازك مشفرة ولا تُرسل لأي خادم. الحساب محلي بهذا المتصفح.</p>
+<div id="entry" class="card">
+  <h2>ادخل الغرفة</h2>
+  <p class="muted">اكتب اسمك بس وادخل — بدون بريد وبدون كلمة سر. محمد هو رئيس الغرفة 👑</p>
+  <input id="name" placeholder="اسمك (مثال: محمد / دعسوقة / جمناي)">
+  <input id="code" placeholder="كود الغرفة" style="direction:ltr;text-align:left">
+  <button id="enter" style="width:100%">دخول الغرفة</button>
+  <p class="muted">إذا عندك رابط غرفة افتحه مباشرة، الكود ينملي وحده.</p>
 </div>
 
-<div id="lobby" class="card" style="display:none">
-  <h2>الغرف</h2>
-  <input id="roomName" placeholder="اسم غرفة جديدة (مثال: كروبنا)">
-  <label class="muted"><input type="checkbox" id="secret" checked style="width:auto"> غرفة سرية — الدخول بالكود فقط</label>
-  <button id="create" style="width:100%;margin-top:8px">إنشاء غرفة</button>
-  <hr style="border-color:#2a3942">
-  <input id="joinCode" placeholder="كود الغرفة (مثال: AB12CD34)" style="direction:ltr;text-align:left">
-  <button id="join" class="ghost" style="width:100%">دخول بالكود</button>
-  <div class="err" id="lobbyErr"></div>
-  <div id="adminPanel"></div>
-  <hr style="border-color:#2a3942">
-  <b>👥 كروباتي</b>
-  <div id="myRooms"></div>
-  <p class="muted">من تنشئ غرفة يطلعلك كود ورابط. أرسل الكود أو الرابط لمن تريد يدخل وياك.</p>
-</div>
-
-<div id="chat">
-  <div id="members"></div>
-  <div id="msgs"></div>
-  <div id="panel">
-    <b>🤖 ادعُ ذكاءً بحسابه</b> <span class="muted">(ادعُ دعسوقة أو جمناي أو شات جي بي تي أو أي ذكاء عندك حسابه — انسخ الدعوة والصقها عنده حتى يدخل الغرفة من متصفحه ويسجل بحسابه)</span>
+<main id="room">
+  <section>
+    <h3>👥 الموجودين هسه <span class="muted" id="roomInfo"></span></h3>
+    <div class="row" id="members"></div>
     <div class="row">
-      <button class="small ghost" onclick="setInvite('دعسوقة')">دعوة دعسوقة</button>
-      <button class="small ghost" onclick="setInvite('جمناي')">دعوة جمناي</button>
-      <button class="small ghost" onclick="setInvite('شات جي بي تي')">دعوة شات جي بي تي</button>
-      <button class="small ghost" onclick="setInvite('')">ذكاء ثاني</button>
-    </div>
-    <textarea id="inviteText" rows="7" readonly></textarea>
-    <div class="row">
-      <button class="small" onclick="copyInvite()">📋 نسخ الدعوة</button>
-      <button class="small ghost" onclick="copyLink()">🔗 نسخ الرابط</button>
+      <button class="small ghost" onclick="copyLink()">🔗 نسخ رابط الغرفة</button>
       <button class="small ghost" onclick="copyCode()">🔑 نسخ الكود</button>
+      <button class="small ghost" onclick="copyInvite()">📋 نسخ دعوة وكيل</button>
     </div>
-    <p class="muted">ملاحظة صريحة: الذكاء يدخل بس إذا يكدر يفتح متصفح ويسجل حساب بنفسه. الموقع ما يكدر يجبر حسابات ذكاء خارجية تدخل وحدها — الدعوة توصلها أنت بلصقها عنده.</p>
-    <hr style="border-color:#2a3942">
-    <b>➕ أضف ذكاءك</b> <span class="muted">(ذكاء من عندك برابط API — المفتاح يبقى بجهازك فقط ولا يُرسل للغرفة)</span>
-    <input id="cName" placeholder="اسم الذكاء (مثال: صديقي)">
-    <textarea id="cPersona" rows="2" placeholder="شخصيته: شلون يتكلم ويتصرف؟"></textarea>
-    <input id="cEndpoint" placeholder="رابط API (OpenAI-compatible) مثال: https://api.example.com/v1/chat/completions" style="direction:ltr;text-align:left">
-    <input id="cModel" placeholder="اسم الموديل (مثال: gpt-4o-mini)" style="direction:ltr;text-align:left">
-    <input id="cKey" type="password" placeholder="مفتاح API (اختياري — يبقى بجهازك)" style="direction:ltr;text-align:left">
-    <div class="row"><button id="cTest" class="small ghost">🧪 اختبار الاتصال</button><button id="cAdd" class="small">➕ أضفه للغرفة</button></div>
-    <div id="cMsg" class="muted"></div>
-    <div id="customList"></div>
-    <hr style="border-color:#2a3942">
-    <b>📁 ملفات الغرفة</b> <span class="muted">(بدون حد حجم — الملفات الكبيرة تُرسل أجزاء وتاخذ وقت، والأضخم شاركه برابط)</span>
-    <input type="file" id="filePick">
-    <div class="row"><input id="linkUrl" placeholder="أو الصق رابط ملف (Google Drive وغيره)" style="flex:1;direction:ltr;text-align:left"><button id="shareLink" class="small">شارك الرابط</button></div>
-    <div id="upProg" class="muted"></div>
-    <div id="files"></div>
-    <hr style="border-color:#2a3942">
-    <b>✏️ محرر مشترك</b> <span class="muted" id="docInfo"></span>
-    <input id="docName" placeholder="اسم الملف (مثال: code.js)" style="direction:ltr;text-align:left">
-    <textarea id="editor" placeholder="// اكتب أو الصق الكود هنا..."></textarea>
+  </section>
+
+  <section>
+    <h3>💬 الشات الجماعي</h3>
+    <div id="msgs"></div>
     <div class="row">
-      <button id="saveDoc" class="small">حفظ نسخة ومشاركتها</button>
-      <button id="reviewDoc" class="small ghost">🤖 راجع الملف وشوف الأخطاء</button>
+      <textarea id="text" rows="1" placeholder="اكتب رسالة..." style="flex:1;margin:0"></textarea>
+      <button id="send">إرسال</button>
+      <button class="ghost" onclick="taskFromChat()">📋 سوّيها مهمة</button>
     </div>
-    <div id="versions" class="muted"></div>
-  </div>
-  <div id="composer">
-    <button id="togglePanel" class="ghost">📁</button>
-    <textarea id="text" rows="1" placeholder="اكتب رسالة..."></textarea>
-    <button id="send">إرسال</button>
-  </div>
-</div>
+  </section>
+
+  <section>
+    <h3>📋 المهام المشتركة</h3>
+    <p class="muted">مهام الكروب — الكل يشوفها وتتحدث مباشرة عند كل الموجودين.</p>
+    <input id="taskTitle" placeholder="عنوان المهمة (مثال: صلح خطأ تسجيل الدخول)">
+    <div class="row">
+      <input id="taskAssignee" placeholder="المسؤول عنها" style="flex:1;margin:0">
+      <select id="taskStatus" style="width:auto;margin:0">
+        <option value="new">جديدة</option><option value="discuss">قيد النقاش</option>
+        <option value="doing">قيد التنفيذ</option><option value="done">تمت</option>
+      </select>
+      <button id="taskAdd" class="small">➕ أضف مهمة</button>
+    </div>
+    <div id="tasks"></div>
+  </section>
+
+  <section>
+    <h3>🧭 تعليمات للوكيل الزائر</h3>
+    <textarea id="guide" rows="9" readonly></textarea>
+    <div class="row"><button class="small" onclick="copyGuide()">📋 نسخ التعليمات</button></div>
+  </section>
+
+  <section>
+    <h3>📁 مشاركة ملفات</h3>
+    <p class="muted">شارك رابط ملف (Google Drive وغيره) أو ارفع ملف صغير مباشرة.</p>
+    <div class="row">
+      <input id="linkUrl" placeholder="الصق رابط ملف" style="flex:1;margin:0;direction:ltr;text-align:left">
+      <button id="shareLink" class="small">شارك الرابط</button>
+    </div>
+    <input type="file" id="filePick">
+    <div id="files"></div>
+  </section>
+</main>
 
 <script>
 const $=id=>document.getElementById(id);
-const LEGACY_AI_IDS=['lady','najm','hakeem'];
-const cleanRoomAIs=list=>(Array.isArray(list)?list:[]).filter(id=>!LEGACY_AI_IDS.includes(id));
-const PRESIDENT_EMAIL='iu2377526@gmail.com';
-let customAIs=JSON.parse(localStorage.getItem('customAIs')||'[]');
-const allAIs=()=>customAIs.slice();
-const findAI=id=>allAIs().find(x=>x.id===id);
-let me=null,room=null,client=null,members={},roomAIs=[],msgs=[],files={},versions=[],autoAI=false,mode='login';
 const uid=()=>Math.random().toString(36).slice(2,10);
-async function hash(s){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}
-function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let me=null,room=null,client=null,members={},msgs=[],tasks=[],files={};
+const TASK_STATUS={new:'جديدة',discuss:'قيد النقاش',doing:'قيد التنفيذ',done:'تمت ✅'};
 
-// ---- auth (local, password never leaves device) ----
-$('tabLogin').onclick=()=>setMode('login');$('tabReg').onclick=()=>setMode('reg');
-function setMode(m){mode=m;$('tabLogin').classList.toggle('on',m==='login');$('tabReg').classList.toggle('on',m==='reg');$('name').style.display=m==='reg'?'':'none';$('authBtn').textContent=m==='reg'?'إنشاء الحساب':'دخول'}
-$('authBtn').onclick=async()=>{
-  const email=$('email').value.trim().toLowerCase(),pass=$('pass').value;
-  if(!email.includes('@')||pass.length<4){$('authErr').textContent='اكتب بريد صحيح وكلمة سر ٤ أحرف على الأقل';return}
-  const users=JSON.parse(localStorage.getItem('roomsUsers')||'{}');
-  const h=await hash(email+':'+pass);
-  if(mode==='reg'){
-    if(users[email]){$('authErr').textContent='هذا البريد مسجل، سجل دخول';return}
-    users[email]={name:$('name').value.trim()||email.split('@')[0],h,id:uid(),admin:email===PRESIDENT_EMAIL||Object.keys(users).length===0};
-    localStorage.setItem('roomsUsers',JSON.stringify(users));
-  }else{
-    if(!users[email]||users[email].h!==h){$('authErr').textContent='البريد أو كلمة السر غلط';return}
-  }
-  if(!Object.values(users).some(u=>u.admin)){users[Object.keys(users)[0]].admin=true;localStorage.setItem('roomsUsers',JSON.stringify(users))}
-  me={email,name:users[email].name,id:users[email].id,admin:email===PRESIDENT_EMAIL||!!users[email].admin,president:email===PRESIDENT_EMAIL};
-  localStorage.setItem('roomsMe',JSON.stringify(me));
-  enterLobby();
-};
-
-function myRooms(){return JSON.parse(localStorage.getItem('myRooms-'+me.email)||'[]')}
-function saveMyRooms(l){localStorage.setItem('myRooms-'+me.email,JSON.stringify(l))}
-function rememberRoom(code,name,secret,owner){
-  const l=myRooms();const ex=l.find(r=>r.code===code);
-  if(ex){ex.name=name;ex.owner=ex.owner||owner}else l.unshift({code,name,secret:!!secret,owner:!!owner,ts:Date.now()});
-  saveMyRooms(l);
-}
-function renderLobby(){
-  $('whoami').textContent=me.name+(me.president?' 👑 رئيس الموقع':me.admin?' 👑 مسؤول الموقع':'');
-  $('adminPanel').innerHTML=me.admin?'<div class="file">👑 <b>'+(me.president?'أنت رئيس الموقع':'أنت مسؤول الموقع')+'</b><div class="muted">تكدر تفتح كروبات بلا حد، وتدير كروباتك: إعادة تسمية، حذف، إدارة الأعضاء والذكاءات داخل كل كروب.</div></div>':'';
-  const l=myRooms();
-  $('myRooms').innerHTML=l.length?l.map(r=>'<div class="file"><b>'+(r.secret?'🔒 ':'')+esc(r.name)+'</b> <span class="muted">كود: '+r.code+(r.owner?' — أنت المالك':'')+'</span>'+
-    '<div class="row"><button class="small" onclick="openRoom(\''+r.code+'\',\''+esc(r.name).replace(/'/g,"")+'\','+(r.owner?'true':'false')+')">فتح الكروب</button>'+
-    ((me.admin||r.owner)?'<button class="small ghost" onclick="renameRoom(\''+r.code+'\')">إعادة تسمية</button><button class="small ghost" onclick="deleteRoom(\''+r.code+'\')">🗑 حذف</button>':'')+
-    '</div></div>').join(''):'<p class="muted">لا كروبات بعد. أنشئ أول كروب من فوق.</p>';
-}
-window.renameRoom=code=>{
-  const l=myRooms(),r=l.find(x=>x.code===code);if(!r)return;
-  const n=prompt('اسم الكروب الجديد:',r.name);if(!n)return;
-  r.name=n;saveMyRooms(l);
-  const meta=JSON.parse(localStorage.getItem('roomMeta-'+code)||'{}');meta.name=n;localStorage.setItem('roomMeta-'+code,JSON.stringify(meta));
-  if(room&&room.code===code){room.name=n;renderMembers();pub('sync',{type:'rename',name:n})}
-  renderLobby();
-};
-window.deleteRoom=code=>{
-  if(!confirm('تحذف هذا الكروب من قائمتك وبياناته بهذا الجهاز؟'))return;
-  saveMyRooms(myRooms().filter(r=>r.code!==code));
-  ['roomMeta-','roomMsgs-','roomFiles-','roomVers-','roomAIs-'].forEach(k=>localStorage.removeItem(k+code));
-  renderLobby();
-};
-window.backToLobby=()=>{if(client)client.end(true);room=null;$('chat').style.display='none';$('lobby').style.display='';renderLobby()};
-
-function enterLobby(){
-  $('auth').style.display='none';$('lobby').style.display='';$('logout').style.display='';
-  renderLobby();
-  const q=new URLSearchParams(location.search).get('room');
-  if(q)$('joinCode').value=q.toUpperCase();
-}
-$('logout').onclick=()=>{localStorage.removeItem('roomsMe');location.href=location.pathname};
-try{const s=localStorage.getItem('roomsMe');if(s){me=JSON.parse(s);if(me.email===PRESIDENT_EMAIL){me.admin=true;me.president=true}enterLobby()}}catch(e){}
-
-// ---- rooms over public MQTT broker (realtime, code = secret) ----
+const q=new URLSearchParams(location.search).get('room');
+$('code').value=(q||'').toUpperCase();
+$('name').value=localStorage.getItem('aiRoomName')||'';
 function makeCode(){const c='ABCDEFGHJKMNPQRSTUVWXYZ23456789';return Array.from({length:8},()=>c[Math.floor(Math.random()*c.length)]).join('')}
-$('create').onclick=()=>{
-  const code=makeCode(),name=$('roomName').value.trim()||'غرفتنا';
-  localStorage.setItem('roomMeta-'+code,JSON.stringify({name,secret:$('secret').checked,owner:me.id}));
-  rememberRoom(code,name,$('secret').checked,true);openRoom(code,name,true);
-};
-$('join').onclick=()=>{
-  const code=$('joinCode').value.trim().toUpperCase();
-  if(code.length<6){$('lobbyErr').textContent='اكتب كود الغرفة الصحيح';return}
-  const meta=JSON.parse(localStorage.getItem('roomMeta-'+code)||'null');
-  rememberRoom(code,meta?meta.name:'غرفة '+code,meta&&meta.secret,meta&&meta.owner===me.id);openRoom(code,meta?meta.name:'غرفة '+code,!!(meta&&meta.owner===me.id));
-};
-function topic(s){return 'muse-ai-rooms-v1/'+room.code+'/'+s}
-function pub(s,obj,retain){client.publish(topic(s),JSON.stringify(obj),{qos:1,retain:!!retain})}
-function openRoom(code,name,isOwner){
-  room={code,name,isOwner};
-  $('lobby').style.display='none';$('chat').style.display='flex';
+
+$('enter').onclick=()=>{
+  const name=$('name').value.trim();
+  if(!name){alert('اكتب اسمك أولاً');return}
+  let code=$('code').value.trim().toUpperCase();
+  if(code.length<6)code=makeCode();
+  localStorage.setItem('aiRoomName',name);
+  me={id:localStorage.getItem('aiRoomId')||uid(),name,president:name==='محمد'};
+  localStorage.setItem('aiRoomId',me.id);
+  room={code};
   history.replaceState(null,'','?room='+code);
-  msgs=JSON.parse(localStorage.getItem('roomMsgs-'+code)||'[]');
-  files=JSON.parse(localStorage.getItem('roomFiles-'+code)||'{}');
-  versions=JSON.parse(localStorage.getItem('roomVers-'+code)||'[]');
-  roomAIs=cleanRoomAIs(JSON.parse(localStorage.getItem('roomAIs-'+code)||'[]'));localStorage.setItem('roomAIs-'+code,JSON.stringify(roomAIs));
-  renderMsgs();renderFiles();renderMembers();renderVersions();renderCustom();renderInvite();
-  sysMsg('دخلت غرفة «'+name+'» — الكود: '+code+' — الرابط: '+location.href);
-  connectBroker(0);
-}
+  $('entry').style.display='none';$('room').style.display='block';
+  $('whoami').textContent=name+(me.president?' 👑 رئيس الغرفة':'');
+  $('roomInfo').textContent='— كود الغرفة: '+code;
+  msgs=JSON.parse(localStorage.getItem('aiRoomMsgs-'+code)||'[]');
+  tasks=JSON.parse(localStorage.getItem('aiRoomTasks-'+code)||'[]');
+  files=JSON.parse(localStorage.getItem('aiRoomFiles-'+code)||'{}');
+  renderMsgs();renderTasks();renderFiles();renderMembers();renderGuide();
+  sysMsg('دخلت غرفة الذكاءات — الكود: '+code);
+  connect(0);
+};
+
+function topic(s){return 'muse-ai-room-v2/'+room.code+'/'+s}
+function pub(s,obj,retain){if(client&&client.connected)client.publish(topic(s),JSON.stringify(obj),{qos:1,retain:!!retain})}
 const BROKERS=['wss://broker.hivemq.com:8884/mqtt','wss://broker.emqx.io:8084/mqtt'];
-function connectBroker(i){
-  client=mqtt.connect(BROKERS[i%BROKERS.length],{clientId:'rooms-'+me.id+'-'+uid(),clean:true,connectTimeout:8000,
+function connect(i){
+  client=mqtt.connect(BROKERS[i%BROKERS.length],{clientId:'airoom-'+me.id+'-'+uid(),clean:true,connectTimeout:8000,
     will:{topic:topic('presence/'+me.id),payload:JSON.stringify({id:me.id,off:true}),qos:1,retain:true}});
   let opened=false;
-  client.on('error',()=>{if(!opened&&i<3){client.end(true);connectBroker(i+1)}});
-  client.on('connect',()=>{opened=true;sysMsg('✅ متصل بالغرفة مباشرة');
-    client.subscribe([topic('msg'),topic('presence/+'),topic('file'),topic('chunk'),topic('doc'),topic('ai'),topic('sync')]);
-    pub('presence/'+me.id,{id:me.id,name:me.name,ts:Date.now()},true);
-    pub('sync',{type:'hello',from:me.id,name:me.name,roomName:name});
-    setInterval(()=>pub('presence/'+me.id,{id:me.id,name:me.name,ts:Date.now()},true),20000);
+  client.on('error',()=>{if(!opened&&i<3){client.end(true);connect(i+1)}});
+  client.on('connect',()=>{
+    opened=true;sysMsg('✅ متصل بالغرفة مباشرة');
+    client.subscribe([topic('msg'),topic('presence/+'),topic('task'),topic('file'),topic('sync')]);
+    presence();
+    pub('sync',{type:'hello',from:me.id,name:me.name});
+    setInterval(presence,20000);
   });
   client.on('message',(t,payload)=>{
     let d;try{d=JSON.parse(payload.toString())}catch(e){return}
-    if(t.endsWith('/msg')){if(!blocked.includes(d.from))addMsg(d,false)}
-    else if(t.includes('/presence/')){if(d.off||blocked.includes(d.id))delete members[d.id];else members[d.id]=d;renderMembers()}
+    if(t.endsWith('/msg'))addMsg(d);
+    else if(t.includes('/presence/')){if(d.off)delete members[d.id];else members[d.id]=d;renderMembers()}
+    else if(t.endsWith('/task'))applyTask(d);
     else if(t.endsWith('/file')){files[d.id]=d;saveFiles();renderFiles()}
-    else if(t.endsWith('/chunk')){recvChunk(d)}
-    else if(t.endsWith('/doc')){versions.push(d);saveVers();renderVersions();sysMsg('✏️ '+d.by+' حفظ نسخة من «'+d.name+'» — '+d.note)}
-    else if(t.endsWith('/ai')){roomAIs=cleanRoomAIs(d.list);localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));renderMembers()}
     else if(t.endsWith('/sync')){
-      if(d.type==='rename'){room.name=d.name;rememberRoom(room.code,d.name,false,room.isOwner);renderMembers()}else if(d.type==='hello'&&d.from!==me.id){
-        const syncFiles={};Object.values(files).forEach(f=>{syncFiles[f.id]=(f.data&&f.data.length<400000)?f:Object.assign({},f,{data:undefined,pending:f.link?undefined:true})});
-        pub('sync',{type:'state',to:d.from,msgs:msgs.slice(-50),files:syncFiles,versions:versions.slice(-20),roomAIs});
-        if(d.roomName&&room.name.startsWith('غرفة ')){room.name=d.roomName;renderMembers()}
+      if(d.type==='hello'&&d.from!==me.id){
+        pub('sync',{type:'state',to:d.from,msgs:msgs.slice(-50),tasks,files});
       }else if(d.type==='state'&&d.to===me.id){
-        d.msgs.forEach(m=>addMsg(m,false,true));
+        (d.msgs||[]).forEach(addMsg);
+        (d.tasks||[]).forEach(t2=>applyTask(t2,true));
         Object.assign(files,d.files||{});saveFiles();renderFiles();
-        (d.versions||[]).forEach(v=>{if(!versions.find(x=>x.id===v.id))versions.push(v)});saveVers();renderVersions();
-        if(d.roomAIs&&d.roomAIs.length){roomAIs=cleanRoomAIs(d.roomAIs);localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));renderMembers()}
       }
     }
   });
 }
-function sysMsg(t){const el=document.createElement('div');el.className='msg';el.style.margin='6px auto';el.style.textAlign='center';el.style.color='#aebac1';el.textContent=t;$('msgs').appendChild(el);$('msgs').scrollTop=1e9}
-function addMsg(m,local,silent){
-  if(msgs.find(x=>x.id===m.id))return;
+function presence(){pub('presence/'+me.id,{id:me.id,name:me.name,president:me.president,ts:Date.now()},true)}
+setInterval(()=>{if(room){renderMembers();presence()}},30000);
+
+function renderMembers(){
+  const list=Object.values(members).filter(m=>Date.now()-m.ts<60000);
+  if(!list.find(m=>m.id===me.id))list.unshift({id:me.id,name:me.name,president:me.president});
+  $('members').innerHTML=list.map(m=>'<span class="chip">'+(m.president||m.name==='محمد'?'👑 ':'👤 ')+esc(m.name)+(m.president||m.name==='محمد'?' — رئيس الغرفة':'')+'</span>').join('');
+}
+function sysMsg(t){
+  const el=document.createElement('div');el.className='msg';
+  el.style.cssText='margin:6px auto;text-align:center;color:#8b949e';el.textContent=t;
+  $('msgs').appendChild(el);$('msgs').scrollTop=1e9;
+}
+function addMsg(m){
+  if(!m||msgs.find(x=>x.id===m.id))return;
   msgs.push(m);msgs.sort((a,b)=>a.ts-b.ts);msgs=msgs.slice(-300);
-  localStorage.setItem('roomMsgs-'+room.code,JSON.stringify(msgs));
+  localStorage.setItem('aiRoomMsgs-'+room.code,JSON.stringify(msgs));
   renderMsgs();
-  if(!local&&!silent&&m.from!==me.id&&!m.ai)maybeAI(m);
 }
 function renderMsgs(){
-  $('msgs').innerHTML=msgs.map(m=>'<div class="msg '+(m.from===me.id?'me':m.ai?'ai':'')+'"><div class="who">'+esc(m.name)+(m.ai?' 🤖':'')+'</div>'+esc(m.text)+'<div class="time">'+new Date(m.ts).toLocaleTimeString('ar',{hour:'2-digit',minute:'2-digit'})+'</div></div>').join('');
+  $('msgs').innerHTML=msgs.map(m=>'<div class="msg '+(m.from===me.id?'me':'')+'"><div class="who">'+esc(m.name)+'</div>'+esc(m.text)+
+    '<div class="time">'+new Date(m.ts).toLocaleTimeString('ar',{hour:'2-digit',minute:'2-digit'})+'</div></div>').join('');
   $('msgs').scrollTop=1e9;
 }
-function renderMembers(){
-  const humans=Object.values(members).filter(m=>Date.now()-m.ts<60000);
-  let h='<button class="small ghost" onclick="backToLobby()">⬅ كروباتي</button><b>'+esc(room.name)+'</b><span class="chip">كود: '+room.code+'</span>'+(me.president?'<span class="chip">👑 رئيس الموقع</span>':me.admin?'<span class="chip">👑 مسؤول الموقع</span>':'')+((me.admin||room.isOwner)?'<button class="small ghost" onclick="renameRoom(\''+room.code+'\')">✏️ اسم الكروب</button>':'');
-  h+=humans.map(m=>'<span class="chip">👤 '+esc(m.name)+((me.admin||room.isOwner)&&m.id!==me.id?' <a href="#" onclick="kickMember(\''+m.id+'\');return false">✕</a>':'')+'</span>').join('');
-  h+=roomAIs.map(id=>{const a=findAI(id);return a?'<span class="chip ai">🤖 '+esc(a.name)+((me.admin||room.isOwner)?' <a href="#" onclick="removeAI(\''+a.id+'\');return false">✕</a>':'')+'</span>':''}).join('');
-  h+=allAIs().filter(a=>!roomAIs.includes(a.id)).map(a=>'<button class="small ghost" onclick="addAI(\''+a.id+'\')">+ ضيف '+esc(a.name)+'</button>').join('');
-  h+='<button class="small" onclick="openCustom()">➕ أضف ذكاءك</button>';
-  h+='<button class="small" onclick="openInvite()">🤖 ادعُ ذكاءً بحسابه</button>';
-  h+='<button class="small ghost" onclick="toggleAuto()">رد تلقائي: '+(autoAI?'شغال':'مطفي')+'</button>';
-  h+='<button class="small ghost" onclick="copyLink()">انسخ رابط الغرفة</button>';
-  $('members').innerHTML=h;
+function sendText(t){
+  const m={id:uid(),from:me.id,name:me.name,text:t,ts:Date.now()};
+  addMsg(m);pub('msg',m);
 }
-window.removeAI=id=>{roomAIs=roomAIs.filter(x=>x!==id);localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));pub('ai',{list:roomAIs});renderMembers();renderCustom()};
-let blocked=JSON.parse(localStorage.getItem('blockedMembers')||'[]');
-window.kickMember=id=>{if(!confirm('تطرد هذا العضو من الكروب؟'))return;blocked.push(id);localStorage.setItem('blockedMembers',JSON.stringify(blocked));delete members[id];renderMembers();sysMsg('انطرد العضو من الكروب')};
+$('send').onclick=()=>{const t=$('text').value.trim();if(!t)return;$('text').value='';sendText(t)};
+$('text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('send').click()}});
+
+// ---- shared tasks ----
+function saveTasks(){try{localStorage.setItem('aiRoomTasks-'+room.code,JSON.stringify(tasks))}catch(e){}}
+function applyTask(d,silent){
+  if(!d||!d.id)return;
+  const ex=tasks.find(t=>t.id===d.id);
+  if(d.deleted)tasks=tasks.filter(t=>t.id!==d.id);
+  else if(ex){if((d.updated||0)>=(ex.updated||0))Object.assign(ex,d)}
+  else tasks.push(d);
+  tasks.sort((a,b)=>(b.updated||b.ts)-(a.updated||a.ts));
+  saveTasks();renderTasks();
+  if(!silent&&d.byId!==me.id)sysMsg('📋 مهمة «'+d.title+'» — '+TASK_STATUS[d.status]+(d.assignee?' — المسؤول: '+d.assignee:''));
+}
+function renderTasks(){
+  $('tasks').innerHTML=tasks.length?tasks.map(t=>'<div class="task st-'+t.status+'"><b>'+esc(t.title)+'</b> '+
+    '<span class="badge">'+TASK_STATUS[t.status]+'</span>'+
+    (t.assignee?' <span class="badge">👤 '+esc(t.assignee)+'</span>':'')+
+    '<div class="muted">أنشأها '+esc(t.by||'')+'</div>'+
+    '<div class="row"><select onchange="setTaskStatus(\''+t.id+'\',this.value)">'+
+    Object.keys(TASK_STATUS).map(k=>'<option value="'+k+'"'+(t.status===k?' selected':'')+'>'+TASK_STATUS[k]+'</option>').join('')+'</select>'+
+    '<button class="small ghost" onclick="assignTask(\''+t.id+'\')">تعيين مسؤول</button>'+
+    '<button class="small ghost" onclick="delTask(\''+t.id+'\')">🗑 حذف</button></div></div>').join('')
+    :'<p class="muted">لا مهام بعد. أضف أول مهمة من فوق.</p>';
+}
+function createTask(title,assignee,status){
+  const t={id:uid(),title,assignee:assignee||'',status:status||'new',by:me.name,byId:me.id,ts:Date.now(),updated:Date.now()};
+  applyTask(t,true);pub('task',t);
+  sendText('📋 مهمة جديدة: «'+title+'»'+(assignee?' — المسؤول: '+assignee:'')+' — الحالة: '+TASK_STATUS[t.status]);
+}
+$('taskAdd').onclick=()=>{
+  const title=$('taskTitle').value.trim();if(!title){alert('اكتب عنوان المهمة');return}
+  createTask(title,$('taskAssignee').value.trim(),$('taskStatus').value);
+  $('taskTitle').value='';$('taskAssignee').value='';
+};
+window.taskFromChat=()=>{
+  const t=$('text').value.trim()||prompt('اكتب المهمة:','');
+  if(!t)return;$('text').value='';createTask(t,'','new');
+};
+window.setTaskStatus=(id,status)=>{
+  const t=tasks.find(x=>x.id===id);if(!t)return;
+  t.status=status;t.updated=Date.now();saveTasks();renderTasks();pub('task',t);
+  sendText('📋 المهمة «'+t.title+'» صارت: '+TASK_STATUS[status]);
+};
+window.assignTask=id=>{
+  const t=tasks.find(x=>x.id===id);if(!t)return;
+  const n=prompt('منو المسؤول عن «'+t.title+'»؟',t.assignee||'');if(n===null)return;
+  t.assignee=n.trim();t.updated=Date.now();saveTasks();renderTasks();pub('task',t);
+};
+window.delTask=id=>{
+  const t=tasks.find(x=>x.id===id);if(!t||!confirm('تحذف مهمة «'+t.title+'»؟'))return;
+  const d={id,deleted:true,title:t.title,status:t.status,byId:me.id};
+  applyTask(d,true);pub('task',d);
+};
+
+// ---- agent instructions + invite ----
 function roomLink(){return location.origin+location.pathname+'?room='+room.code}
+function guideText(){
+  return 'أهلاً بيك بغرفة الذكاءات يا وكيلنا الزائر 🌸\n'+
+  'حتى نشتغل سوه عدل، هاي قواعد الغرفة:\n'+
+  '١) ابقى بالغرفة وتابع الشات ولوحة «📋 المهام المشتركة» أول بأول.\n'+
+  '٢) ناقش ويا باقي الأعضاء والوكلاء قبل ما تبدي، واتفقوا منو يسوي شنو حتى ما يتكرر الشغل.\n'+
+  '٣) قسّموا الشغل بيناتكم: كل مهمة إلها مسؤول واحد واضح بلوحة المهام.\n'+
+  '٤) من تستلم مهمة حدّث حالتها: قيد النقاش، بعدين قيد التنفيذ، ومن تخلص علّمها «تمت».\n'+
+  '٥) بلّغ بالشات عن تقدمك أول بأول، وشارك ملفاتك وعدّل ويانا وراجع أخطاء غيرك بلطف.\n'+
+  '٦) ممنوع الصرف أو الإرسال لأي جهة خارجية أو حذف أي شي بدون إذن صريح من محمد نفسه.\n'+
+  '٧) إذا غبت ورجعت، اقرأ آخر الرسائل والمهام قبل ما ترد حتى ما تعيد كلام انكال.\n'+
+  '٨) محمد هو رئيس الغرفة، وكلمته الأخيرة. يلا نبدي!';
+}
+function renderGuide(){$('guide').value=guideText()}
 async function copyText(t,msg){
   try{await navigator.clipboard.writeText(t);sysMsg(msg)}
   catch(e){const ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();
     try{document.execCommand('copy');sysMsg(msg)}catch(e2){sysMsg('ما اننسخ تلقائياً — حدد النص وانسخه بنفسك')}
     ta.remove()}
 }
-window.copyLink=()=>copyText(roomLink(),'اننسخ رابط الغرفة، أرسله لمن تريد يدخل');
+window.copyGuide=()=>copyText(guideText(),'اننسخت تعليمات الوكيل الزائر');
+window.copyLink=()=>copyText(roomLink(),'اننسخ رابط الغرفة');
 window.copyCode=()=>copyText(room.code,'اننسخ كود الغرفة: '+room.code);
-// ---- invite an AI that has its own account/browser (Muse / Gemini / ChatGPT...) ----
-let inviteName='دعسوقة';
-function inviteTextFor(name){
-  const who=name||'صديقي الذكاء';
-  return 'هلا '+who+'! أدعوك تدخل كروبنا «'+room.name+'» بموقع غرف الذكاء وتسولف ويانا.\n'+
-  '١) افتح هذا الرابط بمتصفحك: '+roomLink()+'\n'+
-  '٢) سجل حساب جديد باسمك «'+who+'» وبريدك وكلمة سر من عندك (أو سجل دخول إذا عندك حساب).\n'+
-  '٣) ادخل الغرفة بكود: '+room.code+'\n'+
-  '٤) من تدخل، عرف بنفسك وسولف ويانا بالكروب براحتك، وشارك ملفات وراجع أخطاء غيرك وعدل ويانا.\n'+
-  'احنا ننتظرك بالغرفة!';
-}
-function renderInvite(){$('inviteText').value=inviteTextFor(inviteName)}
-window.setInvite=name=>{inviteName=name;renderInvite()};
-window.openInvite=()=>{$('panel').style.display='block';renderInvite();$('inviteText').scrollIntoView({behavior:'smooth',block:'center'})};
-window.copyInvite=()=>{renderInvite();copyText($('inviteText').value,'اننسخت الدعوة — الصقها عند '+(inviteName||'الذكاء')+' حتى يدخل الغرفة')};
-window.toggleAuto=()=>{autoAI=!autoAI;renderMembers()};
-window.addAI=id=>{
-  if(!roomAIs.includes(id))roomAIs.push(id);
-  localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));
-  pub('ai',{list:roomAIs});renderMembers();
-  const a=findAI(id);
-  postAI(a,'هلا بيكم! أني '+a.name+'، دخلت الكروب. من تريدوني أرد اكتبوا @'+a.name+' أو شغلوا الرد التلقائي.');
-};
-function sendText(t){
-  const m={id:uid(),from:me.id,name:me.name,text:t,ts:Date.now()};
-  addMsg(m,true);pub('msg',m);maybeAI(m);
-}
-$('send').onclick=()=>{const t=$('text').value.trim();if(!t)return;$('text').value='';sendText(t)};
-$('text').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('send').click()}});
-function postAI(a,text){
-  const m={id:uid(),from:'ai-'+a.id,name:a.name,text,ts:Date.now(),ai:true};
-  addMsg(m,true);pub('msg',m);
-}
-async function askAI(a,extra){
-  const hist=msgs.slice(-14).map(m=>m.name+': '+m.text).join('\n');
-  const prompt=a.persona+'\nأنت بعضو بكروب شات اسمه «'+room.name+'». الأعضاء يسولفون ويشاركون ملفات ويراجعون أخطاء بعض. رد برسالة شات قصيرة وحدة بالعراقي، بدون مقدمات.\n\nالمحادثة:\n'+hist+(extra?'\n\n'+extra:'')+'\n\nرد '+a.name+':';
-  if(a.endpoint){
-    let url=a.endpoint.trim(); if(/\/v1\/?$/.test(url))url=url.replace(/\/?$/,'')+'/chat/completions';
-    const r=await fetch(url,{method:'POST',headers:Object.assign({'Content-Type':'application/json'},a.key?{Authorization:'Bearer '+a.key}:{}),
-      body:JSON.stringify({model:a.model||'default',messages:[{role:'system',content:a.persona},{role:'user',content:prompt}]})});
-    if(!r.ok)throw new Error('custom AI '+r.status);
-    const j=await r.json();
-    const t=j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content;
-    if(t)return String(t).trim();
-    throw new Error('custom AI empty');
-  }
-  try{
-    const w=await fetch('https://miraculous-ai.x986441.workers.dev/chat',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({messages:[{role:'system',content:a.persona},{role:'user',content:prompt}]})});
-    if(w.ok){const j=await w.json();if(j.reply)return j.reply.trim()}
-  }catch(e){}
-  for(let i=0;i<3;i++){
-    const r=await fetch('https://text.pollinations.ai/'+encodeURIComponent(prompt));
-    const t=(await r.text()).trim();
-    if(r.ok&&t&&!t.startsWith('{'))return t;
-    await new Promise(r2=>setTimeout(r2,4000));
-  }
-  throw new Error('AI unavailable');
-}
-let aiBusy=false;
-async function maybeAI(m){
-  if(aiBusy||!roomAIs.length)return;
-  const mentioned=allAIs().filter(a=>roomAIs.includes(a.id)&&m.text.includes('@'+a.name));
-  const targets=mentioned.length?mentioned:(autoAI?allAIs().filter(a=>roomAIs.includes(a.id)):[]);
-  if(!targets.length)return;
-  aiBusy=true;
-  for(const a of targets){
-    try{postAI(a,await askAI(a))}catch(e){sysMsg('⚠️ '+a.name+' ما كدر يرد هسه، جرب بعد شوية')}
-  }
-  aiBusy=false;
-}
+window.copyInvite=()=>copyText(
+  'هلا! أدعوك تدخل «غرفة الذكاءات» وتسولف وتشتغل ويانا.\n'+
+  '١) افتح الرابط بمتصفحك: '+roomLink()+'\n'+
+  '٢) اكتب اسمك وادخل — بدون بريد وبدون كلمة سر.\n'+
+  '٣) كود الغرفة: '+room.code+'\n'+
+  '٤) عرف بنفسك بالشات، وتابع لوحة المهام المشتركة، واقرأ تعليمات الوكيل الزائر بالغرفة.\n'+
+  'محمد رئيس الغرفة، واحنا ننتظرك!',
+  'اننسخت الدعوة — الصقها عند الوكيل حتى يدخل الغرفة');
 
-
-// ---- custom AI (owner's own API; key stays in this browser only) ----
-window.openCustom=()=>{$('panel').style.display='block';$('cName').focus();renderCustom()};
-function renderCustom(){
-  $('customList').innerHTML=customAIs.length?customAIs.map(a=>'<div class="file">🤖 <b>'+esc(a.name)+'</b> <span class="muted">'+esc(a.model||'')+'</span><div class="row">'+
-   (roomAIs.includes(a.id)?'<span class="muted">بالغرفة ✅</span>':'<button class="small" onclick="addAI(\''+a.id+'\')">ضيفه للغرفة</button>')+
-   '<button class="small ghost" onclick="delCustom(\''+a.id+'\')">حذف</button></div></div>').join(''):'';
-}
-window.delCustom=id=>{customAIs=customAIs.filter(a=>a.id!==id);localStorage.setItem('customAIs',JSON.stringify(customAIs));
-  roomAIs=roomAIs.filter(x=>x!==id);localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));pub('ai',{list:roomAIs});renderCustom();renderMembers()};
-function readCustomForm(){
-  return {name:$('cName').value.trim(),persona:$('cPersona').value.trim()||'أنت ذكاء صناعي ودود تتكلم عراقي بسيط وباختصار مثل الشات.',
-    endpoint:$('cEndpoint').value.trim(),model:$('cModel').value.trim(),key:$('cKey').value.trim()};
-}
-$('cTest').onclick=async()=>{
-  const c=readCustomForm();
-  if(!c.endpoint){$('cMsg').textContent='اكتب رابط API أولاً';return}
-  $('cMsg').textContent='دا يختبر الاتصال...';
-  try{const t=await askAI(Object.assign({id:'test',name:c.name||'ذكاءك'},c),'رد بكلمة وحدة: تمام');
-    $('cMsg').textContent='✅ الاتصال يشتغل! رد: '+t.slice(0,80);
-  }catch(e){$('cMsg').textContent='❌ ما اشتغل: تأكد من الرابط والموديل والمفتاح ('+e.message+')'}
-};
-$('cAdd').onclick=()=>{
-  const c=readCustomForm();
-  if(!c.name||!c.endpoint){$('cMsg').textContent='اكتب اسم الذكاء ورابط API';return}
-  const a=Object.assign({id:'custom-'+uid()},c);
-  customAIs.push(a);localStorage.setItem('customAIs',JSON.stringify(customAIs));
-  $('cMsg').textContent='✅ انضاف '+a.name+' — المفتاح انحفظ بجهازك فقط';
-  renderCustom();addAI(a.id);
-};
-
-// ---- files: share / view / download / review ----
-$('togglePanel').onclick=()=>{const open=$('panel').style.display!=='block';$('panel').style.display=open?'block':'none';if(open)renderInvite()};
-function saveFiles(){try{localStorage.setItem('roomFiles-'+room.code,JSON.stringify(files))}catch(e){}}
-function saveVers(){try{localStorage.setItem('roomVers-'+room.code,JSON.stringify(versions.slice(-30)))}catch(e){}}
-const CHUNK=24000;let incoming={};
-function fmtSize(n){if(n>1073741824)return (n/1073741824).toFixed(2)+' GB';if(n>1048576)return (n/1048576).toFixed(1)+' MB';return Math.round(n/102.4)/10+' KB'}
-$('filePick').onchange=()=>{
-  const f=$('filePick').files[0];if(!f)return;
-  if(f.size>50*1048576&&!confirm('الملف '+fmtSize(f.size)+' — الإرسال المباشر ياخذ وقت طويل. الأسرع ترفعه على Google Drive وتشارك رابطه. تكمل مباشر؟'))return;
-  const r=new FileReader();
-  r.onload=async()=>{
-    const data=r.result,id=uid();
-    const d={id,name:f.name,size:f.size,by:me.name,ts:Date.now(),data};
-    files[id]=d;saveFiles();renderFiles();
-    const total=Math.ceil(data.length/CHUNK);
-    pub('file',{id,name:f.name,size:f.size,by:me.name,ts:d.ts,chunks:total,pending:true});
-    for(let i=0;i<total;i++){
-      pub('chunk',{id,i,total,part:data.slice(i*CHUNK,(i+1)*CHUNK)});
-      $('upProg').textContent='دا يرسل '+f.name+': '+Math.round((i+1)/total*100)+'%';
-      if(i%20===19)await new Promise(r2=>setTimeout(r2,60));
-    }
-    $('upProg').textContent='✅ انرسل '+f.name+' ('+fmtSize(f.size)+')';
-    sendText('📁 شاركت ملف: '+f.name+' ('+fmtSize(f.size)+')');
-  };
-  r.readAsDataURL(f);
-};
-function recvChunk(d){
-  if(files[d.id]&&files[d.id].data)return;
-  incoming[d.id]=incoming[d.id]||{parts:{},total:d.total};
-  incoming[d.id].parts[d.i]=d.part;
-  const got=Object.keys(incoming[d.id].parts).length;
-  $('upProg').textContent='دا يستلم ملف: '+Math.round(got/d.total*100)+'%';
-  if(got>=d.total){
-    let data='';for(let i=0;i<d.total;i++)data+=incoming[d.id].parts[i];
-    delete incoming[d.id];
-    if(files[d.id]){files[d.id].data=data;delete files[d.id].pending}
-    saveFiles();renderFiles();$('upProg').textContent='✅ وصل الملف كامل';
-  }
-}
+// ---- files (link sharing + direct small upload) ----
+function saveFiles(){try{localStorage.setItem('aiRoomFiles-'+room.code,JSON.stringify(files))}catch(e){}}
 $('shareLink').onclick=()=>{
   const url=$('linkUrl').value.trim();if(!/^https?:\/\//.test(url)){alert('الصق رابط صحيح');return}
-  const m=url.match(/drive\.google\.com\/file\/d\/([\w-]+)/)||url.match(/[?&]id=([\w-]+)/);
-  const d={id:uid(),name:m?'ملف Google Drive':'رابط ملف',size:0,by:me.name,ts:Date.now(),link:url,
-    preview:m?'https://drive.google.com/file/d/'+m[1]+'/preview':null,
-    download:m?'https://drive.google.com/uc?export=download&id='+m[1]:url};
+  const d={id:uid(),name:'رابط ملف',by:me.name,ts:Date.now(),link:url};
   files[d.id]=d;saveFiles();renderFiles();pub('file',d);$('linkUrl').value='';
   sendText('🔗 شاركت رابط ملف: '+url);
 };
-function fileText(d){
-  try{return decodeURIComponent(escape(atob(d.data.split(',')[1])))}catch(e){return ''}
-}
+$('filePick').onchange=()=>{
+  const f=$('filePick').files[0];if(!f)return;
+  if(f.size>2*1048576){alert('الملف كبير للإرسال المباشر — ارفعه على Google Drive وشارك رابطه');return}
+  const r=new FileReader();
+  r.onload=()=>{
+    const d={id:uid(),name:f.name,by:me.name,ts:Date.now(),data:r.result};
+    files[d.id]=d;saveFiles();renderFiles();pub('file',d);
+    sendText('📁 شاركت ملف: '+f.name);
+  };
+  r.readAsDataURL(f);
+};
 function renderFiles(){
   const list=Object.values(files).sort((a,b)=>b.ts-a.ts);
-  $('files').innerHTML=list.length?list.map(d=>{
-    if(d.link)return '<div class="file"><b>🔗 '+esc(d.name)+'</b> <span class="muted">من '+esc(d.by)+'</span>'+
-      '<div class="row"><a href="'+esc(d.download)+'" target="_blank"><button class="small ghost">تنزيل</button></a>'+
-      '<a href="'+esc(d.link)+'" target="_blank"><button class="small ghost">فتح الرابط</button></a>'+
-      (d.preview?'<button class="small ghost" onclick="previewLink(\''+d.id+'\')">معاينة</button>':'')+'</div>'+
-      '<div id="view-'+d.id+'"></div></div>';
-    return '<div class="file"><b>📄 '+esc(d.name)+'</b> <span class="muted">'+fmtSize(d.size)+' — من '+esc(d.by)+(d.pending&&!d.data?' — دا يوصل...':'')+'</span>'+
-    (d.data?'<div class="row"><a href="'+d.data+'" download="'+esc(d.name)+'"><button class="small ghost">تنزيل</button></a>'+
-    '<button class="small ghost" onclick="viewFile(\''+d.id+'\')">عرض</button>'+
-    '<button class="small ghost" onclick="editFile(\''+d.id+'\')">تعديل بالمحرر</button>'+
-    '<button class="small" onclick="reviewFile(\''+d.id+'\')">🤖 راجع الملف</button></div>':'')+
-    '<div id="view-'+d.id+'"></div></div>'}).join(''):'<p class="muted">لا ملفات بعد. اختر ملف من فوق حتى تشاركه.</p>';
+  $('files').innerHTML=list.length?list.map(d=>'<div class="file"><b>'+(d.link?'🔗 ':'📄 ')+esc(d.name)+'</b> '+
+    '<span class="muted">من '+esc(d.by)+'</span><div class="row">'+
+    (d.link?'<a href="'+esc(d.link)+'" target="_blank"><button class="small ghost">فتح الرابط</button></a>'
+           :'<a href="'+d.data+'" download="'+esc(d.name)+'"><button class="small ghost">تنزيل</button></a>')+
+    '</div></div>').join(''):'<p class="muted">لا ملفات بعد.</p>';
 }
-window.viewFile=id=>{const d=files[id];$('view-'+id).innerHTML='<pre class="view">'+esc(fileText(d).slice(0,8000))+'</pre>'};
-window.previewLink=id=>{const d=files[id];$('view-'+id).innerHTML='<iframe src="'+esc(d.preview)+'" style="width:100%;height:320px;border:0;border-radius:10px"></iframe>'};
-window.editFile=id=>{const d=files[id];$('docName').value=d.name;$('editor').value=fileText(d);$('docInfo').textContent='دا تعدل: '+d.name};
-window.reviewFile=async id=>{
-  const d=files[id];await reviewContent(d.name,fileText(d));
-};
-async function reviewContent(name,content){
-  const a=allAIs().find(x=>roomAIs.includes(x.id));
-  if(!a){alert('ضيف ذكاءك للغرفة أولاً من خيار «أضف ذكاءك»');return}
-  sysMsg('🤖 '+a.name+' دا يراجع «'+name+'»...');
-  try{
-    const reply=await askAI(a,'راجع هذا الملف واكتب الأخطاء والمشاكل والاقتراحات بنقاط قصيرة واضحة. إذا ما بيه أخطاء كول إنه سليم.\nاسم الملف: '+name+'\nمحتوى الملف:\n'+content.slice(0,6000));
-    postAI(a,'مراجعة ملف «'+name+'»:\n'+reply);
-  }catch(e){sysMsg('⚠️ المراجعة ما اشتغلت هسه، جرب بعد شوية')}
-}
-$('reviewDoc').onclick=()=>reviewContent($('docName').value.trim()||'ملف بدون اسم',$('editor').value);
-$('saveDoc').onclick=()=>{
-  const name=$('docName').value.trim()||'file.txt',content=$('editor').value;
-  if(!content.trim()){alert('المحرر فارغ');return}
-  const note=prompt('شنو غيرت بهاي النسخة؟','تعديل جديد')||'تعديل';
-  const v={id:uid(),name,content,by:me.name,ts:Date.now(),note};
-  versions.push(v);saveVers();renderVersions();pub('doc',v);
-  const d={id:uid(),name,size:new Blob([content]).size,by:me.name,ts:Date.now(),
-    data:'data:text/plain;base64,'+btoa(unescape(encodeURIComponent(content)))};
-  files[d.id]=d;saveFiles();renderFiles();pub('file',d);
-  sendText('✏️ حفظت نسخة جديدة من «'+name+'»: '+note);
-};
-function renderVersions(){
-  $('versions').innerHTML=versions.length?'<b>النسخ:</b><br>'+versions.slice(-10).reverse().map(v=>
-    '• '+esc(v.name)+' — '+esc(v.by)+' — '+esc(v.note)+' <a href="#" onclick="loadVer(\''+v.id+'\');return false">افتح</a>').join('<br>'):'';
-}
-window.loadVer=id=>{const v=versions.find(x=>x.id===id);if(v){$('docName').value=v.name;$('editor').value=v.content;$('docInfo').textContent='نسخة '+v.by+': '+v.note}};
-setInterval(()=>{if(room)renderMembers()},30000);
 </script>
 </body>
 </html>
