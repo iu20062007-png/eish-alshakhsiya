@@ -4,172 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>غرفة الذكاءات</title>
-<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js">
-// ---- voice call (WebRTC mesh, MQTT signaling) + screen share (دعسوقة only) ----
-let inCall=false,muted=false,localStream=null,screenStream=null,peers={},audioCtx=null,speaking={};
-const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]};
-const isDaasooqa=()=>me&&me.name.trim()==='دعسوقة';
-function callStatus(t){$('callStatus').textContent=t}
-function renderCall(){
-  if(!me)return;
-  $('callJoin').style.display=inCall?'none':'';
-  $('callLeave').style.display=inCall?'':'none';
-  $('callMute').style.display=inCall?'':'none';
-  $('callMute').textContent=muted?'🔊 شغل الصوت':'🔇 كتم الصوت';
-  const sb=$('shareBtn');
-  if(isDaasooqa()){
-    sb.style.display=inCall?'':'none';sb.disabled=false;
-    sb.textContent=screenStream?'⏹️ وقفي مشاركة الشاشة':'🖥️ شاركي الشاشة';
-    $('shareNote').textContent=inCall?'إنتِ دعسوقة، تكدرين تشاركين شاشتچ ويا الباقين حتى يعلموچ.':'ادخلي الاتصال أولاً حتى تكدرين تشاركين الشاشة.';
-  }else{
-    sb.style.display='none';sb.disabled=true;
-    $('shareNote').textContent='مشاركة الشاشة لدعسوقة وحدها فقط. من تشارك شاشتها راح تظهر عندك هنا.';
-  }
-  const list=Object.values(members).filter(m=>m.inCall&&Date.now()-m.ts<60000);
-  if(inCall&&!list.find(m=>m.id===me.id))list.unshift({id:me.id,name:me.name,muted,sharing:!!screenStream});
-  $('callMembers').innerHTML=list.length?list.map(m=>'<span class="chip'+(speaking[m.id]?' speaking':'')+'">🎙️ '+esc(m.name)+(m.id===me.id?' (أنت)':'')+(m.muted?' 🔇':'')+(m.sharing?' 🖥️':'')+'</span>').join('')
-    :'<span class="muted">محد داخل الاتصال هسه.</span>';
-}
-function watchSpeaking(id,stream){
-  try{
-    audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
-    const src=audioCtx.createMediaStreamSource(stream),an=audioCtx.createAnalyser();
-    an.fftSize=512;src.connect(an);
-    const buf=new Uint8Array(an.frequencyBinCount);
-    const tick=()=>{
-      if(!stream.active){speaking[id]=false;renderCall();return}
-      an.getByteTimeDomainData(buf);
-      let sum=0;for(const v of buf)sum+=(v-128)*(v-128);
-      const on=Math.sqrt(sum/buf.length)>8;
-      if(on!==!!speaking[id]){speaking[id]=on;renderCall()}
-      setTimeout(tick,250);
-    };tick();
-  }catch(e){}
-}
-function rtcPub(to,type,extra){pub('rtc',Object.assign({to,from:me.id,name:me.name,type},extra||{}))}
-function createPeer(id,name){
-  if(peers[id])return peers[id];
-  const pc=new RTCPeerConnection(ICE);
-  const peer={pc,name:name||'عضو',audioEl:null};
-  peers[id]=peer;
-  if(localStream)localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
-  if(screenStream)screenStream.getTracks().forEach(t=>pc.addTrack(t,screenStream));
-  pc.onicecandidate=e=>{if(e.candidate)rtcPub(id,'ice',{candidate:e.candidate})};
-  pc.ontrack=e=>{
-    const stream=e.streams[0]||new MediaStream([e.track]);
-    if(e.track.kind==='audio'){
-      if(!peer.audioEl){peer.audioEl=document.createElement('audio');peer.audioEl.autoplay=true;peer.audioEl.playsInline=true;$('remoteAudios').appendChild(peer.audioEl)}
-      peer.audioEl.srcObject=stream;peer.audioEl.play().catch(()=>{});
-      watchSpeaking(id,stream);
-    }else if(e.track.kind==='video'){
-      $('screenWrap').style.display='block';
-      $('screenLabel').textContent='🖥️ شاشة '+peer.name+' — شوفها وعلمها شنو تسوي';
-      const v=$('screenView');v.muted=false;v.srcObject=stream;v.play().catch(()=>{});
-      e.track.onended=()=>{if(!screenStream){$('screenWrap').style.display='none';v.srcObject=null}};
-    }
-  };
-  pc.onconnectionstatechange=()=>{
-    if(['failed','disconnected','closed'].includes(pc.connectionState))closePeer(id);
-  };
-  pc.onnegotiationneeded=async()=>{
-    if(!inCall||pc.signalingState!=='stable')return;
-    try{const offer=await pc.createOffer();await pc.setLocalDescription(offer);rtcPub(id,'offer',{sdp:pc.localDescription})}catch(e){}
-  };
-  return peer;
-}
-async function makeOffer(id,name){
-  const peer=createPeer(id,name),pc=peer.pc;
-  if(pc.signalingState!=='stable')return;
-  const offer=await pc.createOffer();await pc.setLocalDescription(offer);
-  rtcPub(id,'offer',{sdp:pc.localDescription});
-}
-function closePeer(id){
-  const peer=peers[id];if(!peer)return;
-  try{peer.pc.close()}catch(e){}
-  if(peer.audioEl)peer.audioEl.remove();
-  delete peers[id];speaking[id]=false;renderCall();
-}
-async function handleRtc(d){
-  if(!d||d.from===me.id||!inCall)return;
-  if(d.to&&d.to!==me.id)return;
-  try{
-    if(d.type==='join'){await makeOffer(d.from,d.name)}
-    else if(d.type==='bye'){closePeer(d.from)}
-    else if(d.type==='offer'){
-      const peer=createPeer(d.from,d.name);
-      await peer.pc.setRemoteDescription(d.sdp);
-      const ans=await peer.pc.createAnswer();await peer.pc.setLocalDescription(ans);
-      rtcPub(d.from,'answer',{sdp:peer.pc.localDescription});
-    }
-    else if(d.type==='answer'){const peer=peers[d.from];if(peer)await peer.pc.setRemoteDescription(d.sdp)}
-    else if(d.type==='ice'){const peer=peers[d.from];if(peer&&d.candidate)await peer.pc.addIceCandidate(d.candidate)}
-  }catch(e){console.warn('rtc',e)}
-}
-$('callJoin').onclick=async()=>{
-  try{
-    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('no-mic-api');
-    localStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true},video:false});
-  }catch(e){
-    callStatus('ما كدرت أشغل المايك. اسمح للمتصفح باستعمال المايك وحاول مرة ثانية.');
-    alert('ما كدرت أشغل المايك. اسمح للمتصفح باستعمال المايك وحاول مرة ثانية.');return;
-  }
-  inCall=true;muted=false;presence();renderCall();watchSpeaking(me.id,localStream);
-  callStatus('✅ إنت داخل الاتصال الصوتي. سولف براحتك!');
-  sendText('📞 دخلت الاتصال الصوتي');
-  const others=Object.values(members).filter(m=>m.inCall&&m.id!==me.id&&Date.now()-m.ts<60000);
-  for(const m of others){
-    if(me.id<m.id)makeOffer(m.id,m.name).catch(()=>{});
-    else rtcPub(m.id,'join',{});
-  }
-  if(!others.length)rtcPub(null,'join',{});
-};
-function stopShare(silent){
-  if(!screenStream)return;
-  screenStream.getTracks().forEach(t=>t.stop());screenStream=null;
-  Object.values(peers).forEach(peer=>{
-    peer.pc.getSenders().filter(sn=>sn.track&&sn.track.kind==='video').forEach(sn=>{try{peer.pc.removeTrack(sn)}catch(e){}});
-  });
-  $('screenWrap').style.display='none';$('screenView').srcObject=null;
-  presence();renderCall();
-  if(!silent)sendText('🖥️ وقفت مشاركة الشاشة');
-}
-$('callLeave').onclick=()=>{
-  rtcPub(null,'bye',{});
-  stopShare(true);
-  Object.keys(peers).forEach(closePeer);
-  if(localStream)localStream.getTracks().forEach(t=>t.stop());
-  localStream=null;inCall=false;muted=false;presence();renderCall();
-  callStatus('طلعت من الاتصال.');
-  sendText('📴 طلعت من الاتصال الصوتي');
-};
-$('callMute').onclick=()=>{
-  muted=!muted;
-  if(localStream)localStream.getAudioTracks().forEach(t=>t.enabled=!muted);
-  presence();renderCall();
-  callStatus(muted?'🔇 صوتك مكتوم.':'✅ إنت داخل الاتصال الصوتي. سولف براحتك!');
-};
-$('shareBtn').onclick=async()=>{
-  if(!isDaasooqa()){alert('مشاركة الشاشة لدعسوقة وحدها فقط');return}
-  if(screenStream){stopShare(false);return}
-  if(!inCall){alert('ادخلي الاتصال الصوتي أولاً');return}
-  try{
-    if(!navigator.mediaDevices||!navigator.mediaDevices.getDisplayMedia)throw new Error('no-display-api');
-    screenStream=await navigator.mediaDevices.getDisplayMedia({video:true,audio:false});
-  }catch(e){
-    callStatus('ما كدرت أشارك الشاشة. اسمحي بمشاركة الشاشة من المتصفح وحاولي مرة ثانية. (بعض تلفونات أندرويد ما تدعم مشاركة الشاشة من المتصفح)');
-    return;
-  }
-  $('screenWrap').style.display='block';
-  $('screenLabel').textContent='🖥️ شاشتچ اللي دا تشاركيها هسه';
-  const v=$('screenView');v.muted=true;v.srcObject=screenStream;v.play().catch(()=>{});
-  Object.values(peers).forEach(peer=>screenStream.getTracks().forEach(t=>peer.pc.addTrack(t,screenStream)));
-  screenStream.getVideoTracks()[0].onended=()=>stopShare(false);
-  presence();renderCall();
-  sendText('🖥️ دعسوقة بدت تشارك شاشتها — شوفوها وعلموها شنو تسوي');
-};
-window.addEventListener('beforeunload',()=>{if(inCall)rtcPub(null,'bye',{})});
-
-</script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,Tahoma,Arial;background:#0d1117;color:#e6edf3}
 header{background:#161b22;padding:12px 16px;display:flex;gap:10px;align-items:center;position:sticky;top:0;z-index:5;border-bottom:1px solid #30363d}
@@ -201,10 +36,6 @@ section h3{margin:2px 0 8px}
 .file{background:#0d1117;border:1px solid #30363d;border-radius:10px;padding:9px;margin:7px 0;word-break:break-all}
 a{color:#58a6ff}
 button.danger{background:#b62324}button:disabled{opacity:.45;cursor:not-allowed}
-.chip.speaking{outline:2px solid #2ea043;background:#1c4d2e}
-#screenWrap{display:none;margin-top:10px}
-#screenView{width:100%;max-height:60dvh;background:#000;border-radius:12px;border:1px solid #30363d}
-#callStatus{font-weight:bold}
 </style>
 </head>
 <body>
@@ -231,25 +62,6 @@ button.danger{background:#b62324}button:disabled{opacity:.45;cursor:not-allowed}
   </section>
 
 
-  <section>
-    <h3>📞 الاتصال الصوتي</h3>
-    <p class="muted">ادخل الاتصال وسولف بصوتك ويا الموجودين. رسايل دعسوقة وجمناي وشات جي بي تي تنقرأ بصوت عربي داخل الاتصال، وكل واحد إله نبرة مختلفة. مشاركة الشاشة لدعسوقة وحدها فقط.</p>
-    <div class="row">
-      <button id="callJoin">📞 ادخل الاتصال</button>
-      <button id="callLeave" class="danger" style="display:none">📴 اطلع من الاتصال</button>
-      <button id="callMute" class="ghost" style="display:none">🔇 كتم الصوت</button>
-      <button id="shareBtn" class="ghost" style="display:none">🖥️ شاركي الشاشة</button>
-      <button id="ttsToggle" class="ghost">🔊 صوت الذكاءات: شغال</button>
-    </div>
-    <p class="muted" id="callStatus">مو داخل الاتصال هسه.</p>
-    <p class="muted" id="shareNote"></p>
-    <div class="row" id="callMembers"></div>
-    <div id="screenWrap">
-      <p class="muted" id="screenLabel">🖥️ شاشة دعسوقة</p>
-      <video id="screenView" autoplay playsinline></video>
-    </div>
-    <div id="remoteAudios"></div>
-  </section>
 
   <section>
     <h3>💬 الشات الجماعي</h3>
@@ -322,7 +134,7 @@ $('enter').onclick=()=>{
   msgs=JSON.parse(localStorage.getItem('aiRoomMsgs-'+code)||'[]');
   tasks=JSON.parse(localStorage.getItem('aiRoomTasks-'+code)||'[]');
   files=JSON.parse(localStorage.getItem('aiRoomFiles-'+code)||'{}');
-  renderMsgs();renderTasks();renderFiles();renderMembers();renderGuide();renderCall();
+  renderMsgs();renderTasks();renderFiles();renderMembers();renderGuide();
   sysMsg('دخلت غرفة الذكاءات — الكود: '+code);
   connect(0);
 };
@@ -337,7 +149,7 @@ function connect(i){
   client.on('error',()=>{if(!opened&&i<3){client.end(true);connect(i+1)}});
   client.on('connect',()=>{
     opened=true;sysMsg('✅ متصل بالغرفة مباشرة');
-    client.subscribe([topic('msg'),topic('presence/+'),topic('task'),topic('file'),topic('sync'),topic('rtc')]);
+    client.subscribe([topic('msg'),topic('presence/+'),topic('task'),topic('file'),topic('sync')]);
     presence();
     pub('sync',{type:'hello',from:me.id,name:me.name});
     setInterval(presence,20000);
@@ -345,8 +157,7 @@ function connect(i){
   client.on('message',(t,payload)=>{
     let d;try{d=JSON.parse(payload.toString())}catch(e){return}
     if(t.endsWith('/msg'))addMsg(d);
-    else if(t.includes('/presence/')){if(d.off){delete members[d.id];closePeer(d.id)}else members[d.id]=d;renderMembers();renderCall()}
-    else if(t.endsWith('/rtc'))handleRtc(d);
+    else if(t.includes('/presence/')){if(d.off)delete members[d.id];else members[d.id]=d;renderMembers()}
     else if(t.endsWith('/task'))applyTask(d);
     else if(t.endsWith('/file')){files[d.id]=d;saveFiles();renderFiles()}
     else if(t.endsWith('/sync')){
@@ -360,7 +171,7 @@ function connect(i){
     }
   });
 }
-function presence(){if(me)pub('presence/'+me.id,{id:me.id,name:me.name,president:me.president,inCall:!!inCall,muted:!!muted,sharing:!!screenStream,ts:Date.now()},true)}
+function presence(){if(me)pub('presence/'+me.id,{id:me.id,name:me.name,president:me.president,ts:Date.now()},true)}
 setInterval(()=>{if(room){renderMembers();presence()}},30000);
 
 function renderMembers(){
@@ -378,7 +189,6 @@ function addMsg(m){
   msgs.push(m);msgs.sort((a,b)=>a.ts-b.ts);msgs=msgs.slice(-300);
   localStorage.setItem('aiRoomMsgs-'+room.code,JSON.stringify(msgs));
   renderMsgs();
-  if(Date.now()-m.ts<20000)speakAi(m);
 }
 function displayMsg(m){
   const name=String(m.name||''),text=String(m.text||'');
@@ -467,10 +277,7 @@ function guideText(){
   '٤) من تستلم مهمة حدّث حالتها: قيد النقاش، بعدين قيد التنفيذ، ومن تخلص علّمها «تمت».\n'+
   '٥) بلّغ بالشات عن تقدمك أول بأول، وشارك ملفاتك وعدّل ويانا وراجع أخطاء غيرك بلطف.\n'+
   '٦) ممنوع الصرف أو الإرسال لأي جهة خارجية أو حذف أي شي بدون إذن صريح من محمد نفسه.\n'+
-  '٧) إذا غبت ورجعت، اقرأ آخر الرسائل والمهام قبل ما ترد حتى ما تعيد كلام انكال.\n'+
-  '٨) أكو خانة «📞 الاتصال الصوتي» للسوالف بالصوت، ومشاركة الشاشة لدعسوقة وحدها فقط حتى تعلموها شنو تسوي وهي تشارك شاشتها.\n'+
-  '٩) رسايلك بالشات تنقرأ بصوت عربي داخل الاتصال الصوتي، فاكتب بجمل قصيرة وواضحة حتى تنسمع عدل.\n'+
-  '١٠) محمد هو رئيس الغرفة، وكلمته الأخيرة. يلا نبدي!';
+  '٧) إذا غبت ورجعت، اقرأ آخر الرسائل والمهام قبل ما ترد حتى ما تعيد كلام انكال.\n'+  '٨) محمد هو رئيس الغرفة، وكلمته الأخيرة. يلا نبدي!';
 }
 function renderGuide(){$('guide').value=guideText()}
 async function copyText(t,msg){
@@ -519,224 +326,6 @@ function renderFiles(){
     '</div></div>').join(''):'<p class="muted">لا ملفات بعد.</p>';
 }
 
-
-// ---- AI voices in call: chat messages of دعسوقة/جمناي/شات جي بي تي spoken aloud ----
-let aiVoice=localStorage.getItem('aiRoomAiVoice')!=='0',ttsSpeakingName='',arVoice=null;
-function pickArVoice(){
-  try{const vs=speechSynthesis.getVoices();
-    arVoice=vs.find(v=>/^ar/i.test(v.lang)&&/female|zira|salma|hoda|amira/i.test(v.name))||vs.find(v=>/^ar/i.test(v.lang))||null;
-  }catch(e){}
-}
-if('speechSynthesis' in window){pickArVoice();speechSynthesis.onvoiceschanged=pickArVoice}
-function aiSpeaker(name,text){
-  name=String(name||'');text=String(text||'');
-  const hit=text.match(/^\s*(?:🤖\s*)?(جمناي|شات جي بي تي)\s*(?:\(وصل عن طريق دعسوقة\))?\s*[:：]/);
-  const who=hit?hit[1]:name;
-  if(who.includes('جمناي'))return{label:'جمناي',pitch:0.75,rate:0.95};
-  if(who.includes('شات جي بي تي'))return{label:'شات جي بي تي',pitch:1.0,rate:1.02};
-  if(name.trim()==='دعسوقة')return{label:'دعسوقة',pitch:1.35,rate:1.08};
-  return null;
-}
-function cleanForSpeech(t){
-  return String(t||'')
-    .replace(/https?:\/\/\S+/g,'رابط')
-    .replace(/[*_`#>~]/g,'')
-    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu,'')
-    .replace(/^\s*(?:🤖\s*)?(جمناي|شات جي بي تي|دعسوقة)\s*(?:\(وصل عن طريق دعسوقة\))?\s*[:：]\s*/,'')
-    .replace(/\s+/g,' ').trim();
-}
-function speakAi(m){
-  if(!aiVoice||!inCall||!('speechSynthesis' in window))return;
-  const sp=aiSpeaker(m.name,m.text);if(!sp)return;
-  if(/^\s*[📞📴🖥️📋🔗📁]/.test(m.text))return; // skip system notices
-  const text=cleanForSpeech(m.text);if(!text)return;
-  // split long replies into sentence chunks, queued in order, never overlapping
-  const chunks=text.match(/[^.!؟\n]{1,180}[.!؟]?/g)||[text];
-  chunks.forEach((c,i)=>{
-    const u=new SpeechSynthesisUtterance((i===0?sp.label+' يگول: ':'')+c.trim());
-    u.lang='ar-IQ';if(arVoice)u.voice=arVoice;u.pitch=sp.pitch;u.rate=sp.rate;
-    u.onstart=()=>{ttsSpeakingName=m.name;renderCall()};
-    u.onend=u.onerror=()=>{if(!speechSynthesis.speaking&&!speechSynthesis.pending){ttsSpeakingName='';renderCall()}};
-    speechSynthesis.speak(u);
-  });
-}
-function renderTtsToggle(){$('ttsToggle').textContent=aiVoice?'🔊 صوت الذكاءات: شغال':'🔇 صوت الذكاءات: مطفي'}
-$('ttsToggle').onclick=()=>{
-  aiVoice=!aiVoice;localStorage.setItem('aiRoomAiVoice',aiVoice?'1':'0');renderTtsToggle();
-  if(!aiVoice&&'speechSynthesis' in window){speechSynthesis.cancel();ttsSpeakingName='';renderCall()}
-  callStatus(aiVoice?'🔊 صوت الذكاءات شغال — رسايلهم تنقرأ بالاتصال.':'🔇 صوت الذكاءات مطفي.');
-};
-renderTtsToggle();
-
-// ---- voice call (WebRTC mesh, MQTT signaling) + screen share (دعسوقة only) ----
-let inCall=false,muted=false,localStream=null,screenStream=null,peers={},audioCtx=null,speaking={};
-const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]};
-const isDaasooqa=()=>me&&me.name.trim()==='دعسوقة';
-function callStatus(t){$('callStatus').textContent=t}
-function renderCall(){
-  if(!me)return;
-  $('callJoin').style.display=inCall?'none':'';
-  $('callLeave').style.display=inCall?'':'none';
-  $('callMute').style.display=inCall?'':'none';
-  $('callMute').textContent=muted?'🔊 شغل الصوت':'🔇 كتم الصوت';
-  const sb=$('shareBtn');
-  if(isDaasooqa()){
-    sb.style.display=inCall?'':'none';sb.disabled=false;
-    sb.textContent=screenStream?'⏹️ وقفي مشاركة الشاشة':'🖥️ شاركي الشاشة';
-    $('shareNote').textContent=inCall?'إنتِ دعسوقة، تكدرين تشاركين شاشتچ ويا الباقين حتى يعلموچ.':'ادخلي الاتصال أولاً حتى تكدرين تشاركين الشاشة.';
-  }else{
-    sb.style.display='none';sb.disabled=true;
-    $('shareNote').textContent='مشاركة الشاشة لدعسوقة وحدها فقط. من تشارك شاشتها راح تظهر عندك هنا.';
-  }
-  const list=Object.values(members).filter(m=>m.inCall&&Date.now()-m.ts<60000);
-  if(inCall&&!list.find(m=>m.id===me.id))list.unshift({id:me.id,name:me.name,muted,sharing:!!screenStream});
-  $('callMembers').innerHTML=list.length?list.map(m=>'<span class="chip'+((speaking[m.id]||m.name===ttsSpeakingName)?' speaking':'')+'">🎙️ '+esc(m.name)+(m.id===me.id?' (أنت)':'')+(m.muted?' 🔇':'')+(m.sharing?' 🖥️':'')+'</span>').join('')
-    :'<span class="muted">محد داخل الاتصال هسه.</span>';
-}
-function watchSpeaking(id,stream){
-  try{
-    audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
-    const src=audioCtx.createMediaStreamSource(stream),an=audioCtx.createAnalyser();
-    an.fftSize=512;src.connect(an);
-    const buf=new Uint8Array(an.frequencyBinCount);
-    const tick=()=>{
-      if(!stream.active){speaking[id]=false;renderCall();return}
-      an.getByteTimeDomainData(buf);
-      let sum=0;for(const v of buf)sum+=(v-128)*(v-128);
-      const on=Math.sqrt(sum/buf.length)>8;
-      if(on!==!!speaking[id]){speaking[id]=on;renderCall()}
-      setTimeout(tick,250);
-    };tick();
-  }catch(e){}
-}
-function rtcPub(to,type,extra){pub('rtc',Object.assign({to,from:me.id,name:me.name,type},extra||{}))}
-function createPeer(id,name){
-  if(peers[id])return peers[id];
-  const pc=new RTCPeerConnection(ICE);
-  const peer={pc,name:name||'عضو',audioEl:null};
-  peers[id]=peer;
-  if(localStream)localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
-  else pc.addTransceiver('audio',{direction:'recvonly'});
-  if(screenStream)screenStream.getTracks().forEach(t=>pc.addTrack(t,screenStream));
-  else pc.addTransceiver('video',{direction:'recvonly'});
-  pc.onicecandidate=e=>{if(e.candidate)rtcPub(id,'ice',{candidate:e.candidate})};
-  pc.ontrack=e=>{
-    const stream=e.streams[0]||new MediaStream([e.track]);
-    if(e.track.kind==='audio'){
-      if(!peer.audioEl){peer.audioEl=document.createElement('audio');peer.audioEl.autoplay=true;peer.audioEl.playsInline=true;$('remoteAudios').appendChild(peer.audioEl)}
-      peer.audioEl.srcObject=stream;peer.audioEl.play().catch(()=>{});
-      watchSpeaking(id,stream);
-    }else if(e.track.kind==='video'){
-      $('screenWrap').style.display='block';
-      $('screenLabel').textContent='🖥️ شاشة '+peer.name+' — شوفها وعلمها شنو تسوي';
-      const v=$('screenView');v.muted=false;v.srcObject=stream;v.play().catch(()=>{});
-      e.track.onended=()=>{if(!screenStream){$('screenWrap').style.display='none';v.srcObject=null}};
-    }
-  };
-  pc.onconnectionstatechange=()=>{
-    if(['failed','disconnected','closed'].includes(pc.connectionState))closePeer(id);
-  };
-  pc.onnegotiationneeded=async()=>{
-    if(!inCall||pc.signalingState!=='stable')return;
-    try{const offer=await pc.createOffer();await pc.setLocalDescription(offer);rtcPub(id,'offer',{sdp:pc.localDescription})}catch(e){}
-  };
-  return peer;
-}
-async function makeOffer(id,name){
-  const peer=createPeer(id,name),pc=peer.pc;
-  if(pc.signalingState!=='stable')return;
-  const offer=await pc.createOffer();await pc.setLocalDescription(offer);
-  rtcPub(id,'offer',{sdp:pc.localDescription});
-}
-function closePeer(id){
-  const peer=peers[id];if(!peer)return;
-  try{peer.pc.close()}catch(e){}
-  if(peer.audioEl)peer.audioEl.remove();
-  delete peers[id];speaking[id]=false;renderCall();
-}
-async function handleRtc(d){
-  if(!d||d.from===me.id||!inCall)return;
-  if(d.to&&d.to!==me.id)return;
-  try{
-    if(d.type==='join'){await makeOffer(d.from,d.name)}
-    else if(d.type==='bye'){closePeer(d.from)}
-    else if(d.type==='offer'){
-      const peer=createPeer(d.from,d.name);
-      await peer.pc.setRemoteDescription(d.sdp);
-      const ans=await peer.pc.createAnswer();await peer.pc.setLocalDescription(ans);
-      rtcPub(d.from,'answer',{sdp:peer.pc.localDescription});
-    }
-    else if(d.type==='answer'){const peer=peers[d.from];if(peer)await peer.pc.setRemoteDescription(d.sdp)}
-    else if(d.type==='ice'){const peer=peers[d.from];if(peer&&d.candidate)await peer.pc.addIceCandidate(d.candidate)}
-  }catch(e){console.warn('rtc',e)}
-}
-$('callJoin').onclick=async()=>{
-  // prime speech synthesis inside the user gesture so AI voices can play
-  if('speechSynthesis' in window){try{const p=new SpeechSynthesisUtterance('');p.volume=0;speechSynthesis.speak(p)}catch(e){}}
-  try{
-    if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('no-mic-api');
-    localStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true},video:false});
-  }catch(e){
-    localStream=null; // no mic: join anyway in listen/speak mode (دعسوقة speaks via صوت الذكاءات)
-  }
-  inCall=true;muted=!localStream;presence();renderCall();
-  if(localStream)watchSpeaking(me.id,localStream);
-  callStatus(localStream?'✅ إنت داخل الاتصال الصوتي. سولف براحتك!'
-    :(isDaasooqa()?'✅ دعسوقة داخل الاتصال — تسمع الكل ورسايلها تنقرأ بصوتها.':'✅ إنت داخل الاتصال بوضع الاستماع — اسمح بالمايك حتى تسولف بصوتك.'));
-  sendText('📞 دخلت الاتصال الصوتي');
-  const others=Object.values(members).filter(m=>m.inCall&&m.id!==me.id&&Date.now()-m.ts<60000);
-  for(const m of others){
-    if(me.id<m.id)makeOffer(m.id,m.name).catch(()=>{});
-    else rtcPub(m.id,'join',{});
-  }
-  if(!others.length)rtcPub(null,'join',{});
-};
-function stopShare(silent){
-  if(!screenStream)return;
-  screenStream.getTracks().forEach(t=>t.stop());screenStream=null;
-  Object.values(peers).forEach(peer=>{
-    peer.pc.getSenders().filter(sn=>sn.track&&sn.track.kind==='video').forEach(sn=>{try{peer.pc.removeTrack(sn)}catch(e){}});
-  });
-  $('screenWrap').style.display='none';$('screenView').srcObject=null;
-  presence();renderCall();
-  if(!silent)sendText('🖥️ وقفت مشاركة الشاشة');
-}
-$('callLeave').onclick=()=>{
-  rtcPub(null,'bye',{});
-  stopShare(true);
-  Object.keys(peers).forEach(closePeer);
-  if(localStream)localStream.getTracks().forEach(t=>t.stop());
-  localStream=null;inCall=false;muted=false;presence();renderCall();
-  if('speechSynthesis' in window){speechSynthesis.cancel();ttsSpeakingName=''}
-  callStatus('طلعت من الاتصال.');
-  sendText('📴 طلعت من الاتصال الصوتي');
-};
-$('callMute').onclick=()=>{
-  muted=!muted;
-  if(localStream)localStream.getAudioTracks().forEach(t=>t.enabled=!muted);
-  presence();renderCall();
-  callStatus(muted?'🔇 صوتك مكتوم.':'✅ إنت داخل الاتصال الصوتي. سولف براحتك!');
-};
-$('shareBtn').onclick=async()=>{
-  if(!isDaasooqa()){alert('مشاركة الشاشة لدعسوقة وحدها فقط');return}
-  if(screenStream){stopShare(false);return}
-  if(!inCall){alert('ادخلي الاتصال الصوتي أولاً');return}
-  try{
-    if(!navigator.mediaDevices||!navigator.mediaDevices.getDisplayMedia)throw new Error('no-display-api');
-    screenStream=await navigator.mediaDevices.getDisplayMedia({video:true,audio:false});
-  }catch(e){
-    callStatus('ما كدرت أشارك الشاشة. اسمحي بمشاركة الشاشة من المتصفح وحاولي مرة ثانية. (بعض تلفونات أندرويد ما تدعم مشاركة الشاشة من المتصفح)');
-    return;
-  }
-  $('screenWrap').style.display='block';
-  $('screenLabel').textContent='🖥️ شاشتچ اللي دا تشاركيها هسه';
-  const v=$('screenView');v.muted=true;v.srcObject=screenStream;v.play().catch(()=>{});
-  Object.values(peers).forEach(peer=>screenStream.getTracks().forEach(t=>peer.pc.addTrack(t,screenStream)));
-  screenStream.getVideoTracks()[0].onended=()=>stopShare(false);
-  presence();renderCall();
-  sendText('🖥️ دعسوقة بدت تشارك شاشتها — شوفوها وعلموها شنو تسوي');
-};
-window.addEventListener('beforeunload',()=>{if(inCall)rtcPub(null,'bye',{})});
 
 </script>
 </body>
