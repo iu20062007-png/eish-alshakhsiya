@@ -90,8 +90,8 @@ body {
 	z-index: 1;
 }
 		</style>
-		<link id="-gd-engine-icon" rel="icon" type="image/png" href="data:," />
-<link rel="apple-touch-icon" href="data:,"/>
+		<link id="-gd-engine-icon" rel="icon" type="image/png" href="index.icon.png" />
+<link rel="apple-touch-icon" href="index.apple-touch-icon.png"/>
 
 	</head>
 	<body>
@@ -104,33 +104,43 @@ body {
 		</noscript>
 
 		<div id="status">
-			<img id="status-splash" class="show-image--true fullsize--true use-filter--true" src="data:," alt="">
+			<img id="status-splash" class="show-image--true fullsize--true use-filter--true" src="index.png" alt="">
 			<progress id="status-progress"></progress>
 			<div id="status-notice"></div>
 		</div>
 
-		
+		<div id="fsbar" style="position:fixed;top:10px;right:10px;z-index:99"><button id="fsbtn" style="font-size:18px;padding:12px 18px;border-radius:10px;background:#2a2140;color:#f0e6c8;border:2px solid #9e7a2e">⛶ FULLSCREEN ملء الشاشة</button></div>
+<div id="loadmsg" style="position:fixed;left:0;right:0;bottom:14%;text-align:center;color:#f0e6c8;font-family:sans-serif;font-size:18px;z-index:98">Loading… 0%</div>
 <script>
-// Payload loader: final wasm+pck gzip hosted on Drive (CORS *), streamed + decompressed
+document.getElementById('fsbtn').addEventListener('click', async () => {
+  try { if(document.fullscreenElement) await document.exitFullscreen();
+    else { await document.documentElement.requestFullscreen(); try{ await screen.orientation.lock('landscape'); }catch(e){} } } catch(e){}
+});
 window.__cursePayload = (async () => {
-  const r = await fetch('https://drive.usercontent.google.com/download?id=1haGqeOnK0Bdmg-Kx-WJzv2oJ7cH0ILcQ&export=download&confirm=t');
-  if(!r.ok) throw new Error('payload '+r.status);
-  const stream = r.body.pipeThrough(new DecompressionStream('gzip'));
-  const buf = await new Response(stream).arrayBuffer();
-  const wasmSize = 43699190;
-  const files = { 'index.wasm': buf.slice(0, wasmSize), 'index.pck': buf.slice(wasmSize) };
-  const origFetch = window.fetch.bind(window);
-  window.fetch = (input, init) => {
-    const url = typeof input === 'string' ? input : input.url;
-    for (const name in files) if (url.endsWith(name)) return Promise.resolve(new Response(files[name].slice(0), {status:200, headers:{'Content-Type': name.endsWith('.wasm')?'application/wasm':'application/octet-stream'}}));
-    return origFetch(input, init);
-  };
+  const N=16, msg=document.getElementById('loadmsg');
+  let b64='';
+  for(let i=0;i<N;i++){
+    let lastErr;
+    for(let a=0;a<3;a++){ try{ const r=await fetch('payload.part-'+String(i).padStart(2,'0')); if(!r.ok) throw new Error(r.status); b64+=await r.text(); lastErr=null; break; }catch(e){ lastErr=e; await new Promise(s=>setTimeout(s,800)); } }
+    if(lastErr) throw lastErr;
+    msg.textContent='Loading… '+Math.round((i+1)/N*100)+'%';
+  }
+  const bin=atob(b64); const gz=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++) gz[i]=bin.charCodeAt(i);
+  const buf=await new Response(new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  const wasmSize=43699190;
+  const files={'index.wasm':buf.slice(0,wasmSize),'index.pck':buf.slice(wasmSize)};
+  const origFetch=window.fetch.bind(window);
+  window.fetch=(input,init)=>{ const url=typeof input==='string'?input:input.url;
+    for(const name in files) if(url.endsWith(name)) return Promise.resolve(new Response(files[name].slice(0),{status:200,headers:{'Content-Type':name.endsWith('.wasm')?'application/wasm':'application/octet-stream'}}));
+    return origFetch(input,init); };
+  msg.remove();
   return true;
 })();
 </script>
 <script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":240433504,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":26373008,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
@@ -218,7 +228,7 @@ const engine = new Engine(GODOT_CONFIG);
 		}
 	} else {
 		setStatusMode('progress');
-		window.__cursePayload.then(() => engine.startGame({
+		window.__cursePayload.then(()=>engine.startGame({
 			'onProgress': function (current, total) {
 				if (current > 0 && total > 0) {
 					statusProgress.value = current;
