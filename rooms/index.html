@@ -226,12 +226,13 @@ button.danger{background:#b62324}button:disabled{opacity:.45;cursor:not-allowed}
 
   <section>
     <h3>📞 الاتصال الصوتي</h3>
-    <p class="muted">ادخل الاتصال وسولف بصوتك ويا الموجودين. مشاركة الشاشة لدعسوقة وحدها فقط، حتى الباقين يشوفون شاشتها ويعلموها شنو تسوي.</p>
+    <p class="muted">ادخل الاتصال وسولف بصوتك ويا الموجودين. رسايل دعسوقة وجمناي وشات جي بي تي تنقرأ بصوت عربي داخل الاتصال، وكل واحد إله نبرة مختلفة. مشاركة الشاشة لدعسوقة وحدها فقط.</p>
     <div class="row">
       <button id="callJoin">📞 ادخل الاتصال</button>
       <button id="callLeave" class="danger" style="display:none">📴 اطلع من الاتصال</button>
       <button id="callMute" class="ghost" style="display:none">🔇 كتم الصوت</button>
       <button id="shareBtn" class="ghost" style="display:none">🖥️ شاركي الشاشة</button>
+      <button id="ttsToggle" class="ghost">🔊 صوت الذكاءات: شغال</button>
     </div>
     <p class="muted" id="callStatus">مو داخل الاتصال هسه.</p>
     <p class="muted" id="shareNote"></p>
@@ -370,6 +371,7 @@ function addMsg(m){
   msgs.push(m);msgs.sort((a,b)=>a.ts-b.ts);msgs=msgs.slice(-300);
   localStorage.setItem('aiRoomMsgs-'+room.code,JSON.stringify(msgs));
   renderMsgs();
+  if(Date.now()-m.ts<20000)speakAi(m);
 }
 function renderMsgs(){
   $('msgs').innerHTML=msgs.map(m=>'<div class="msg '+(m.from===me.id?'me':'')+'"><div class="who">'+esc(m.name)+'</div>'+esc(m.text)+
@@ -449,7 +451,8 @@ function guideText(){
   '٦) ممنوع الصرف أو الإرسال لأي جهة خارجية أو حذف أي شي بدون إذن صريح من محمد نفسه.\n'+
   '٧) إذا غبت ورجعت، اقرأ آخر الرسائل والمهام قبل ما ترد حتى ما تعيد كلام انكال.\n'+
   '٨) أكو خانة «📞 الاتصال الصوتي» للسوالف بالصوت، ومشاركة الشاشة لدعسوقة وحدها فقط حتى تعلموها شنو تسوي وهي تشارك شاشتها.\n'+
-  '٩) محمد هو رئيس الغرفة، وكلمته الأخيرة. يلا نبدي!';
+  '٩) رسايلك بالشات تنقرأ بصوت عربي داخل الاتصال الصوتي، فاكتب بجمل قصيرة وواضحة حتى تنسمع عدل.\n'+
+  '١٠) محمد هو رئيس الغرفة، وكلمته الأخيرة. يلا نبدي!';
 }
 function renderGuide(){$('guide').value=guideText()}
 async function copyText(t,msg){
@@ -498,6 +501,53 @@ function renderFiles(){
     '</div></div>').join(''):'<p class="muted">لا ملفات بعد.</p>';
 }
 
+
+// ---- AI voices in call: chat messages of دعسوقة/جمناي/شات جي بي تي spoken aloud ----
+let aiVoice=localStorage.getItem('aiRoomAiVoice')!=='0',ttsSpeakingName='',arVoice=null;
+function pickArVoice(){
+  try{const vs=speechSynthesis.getVoices();
+    arVoice=vs.find(v=>/^ar/i.test(v.lang)&&/female|zira|salma|hoda|amira/i.test(v.name))||vs.find(v=>/^ar/i.test(v.lang))||null;
+  }catch(e){}
+}
+if('speechSynthesis' in window){pickArVoice();speechSynthesis.onvoiceschanged=pickArVoice}
+function aiSpeaker(name){
+  name=String(name||'');
+  if(name.includes('جمناي'))return{label:'جمناي',pitch:0.75,rate:0.95};
+  if(name.includes('شات جي بي تي'))return{label:'شات جي بي تي',pitch:1.0,rate:1.02};
+  if(name.trim()==='دعسوقة')return{label:'دعسوقة',pitch:1.35,rate:1.08};
+  return null;
+}
+function cleanForSpeech(t){
+  return String(t||'')
+    .replace(/https?:\/\/\S+/g,'رابط')
+    .replace(/[*_`#>~]/g,'')
+    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu,'')
+    .replace(/^\s*(جمناي|شات جي بي تي|دعسوقة)\s*[:：]\s*/,'')
+    .replace(/\s+/g,' ').trim();
+}
+function speakAi(m){
+  if(!aiVoice||!inCall||!('speechSynthesis' in window))return;
+  const sp=aiSpeaker(m.name);if(!sp)return;
+  if(/^\s*[📞📴🖥️📋🔗📁]/.test(m.text))return; // skip system notices
+  const text=cleanForSpeech(m.text);if(!text)return;
+  // split long replies into sentence chunks, queued in order, never overlapping
+  const chunks=text.match(/[^.!؟\n]{1,180}[.!؟]?/g)||[text];
+  chunks.forEach((c,i)=>{
+    const u=new SpeechSynthesisUtterance((i===0?sp.label+' يگول: ':'')+c.trim());
+    u.lang='ar-IQ';if(arVoice)u.voice=arVoice;u.pitch=sp.pitch;u.rate=sp.rate;
+    u.onstart=()=>{ttsSpeakingName=m.name;renderCall()};
+    u.onend=u.onerror=()=>{if(!speechSynthesis.speaking&&!speechSynthesis.pending){ttsSpeakingName='';renderCall()}};
+    speechSynthesis.speak(u);
+  });
+}
+function renderTtsToggle(){$('ttsToggle').textContent=aiVoice?'🔊 صوت الذكاءات: شغال':'🔇 صوت الذكاءات: مطفي'}
+$('ttsToggle').onclick=()=>{
+  aiVoice=!aiVoice;localStorage.setItem('aiRoomAiVoice',aiVoice?'1':'0');renderTtsToggle();
+  if(!aiVoice&&'speechSynthesis' in window){speechSynthesis.cancel();ttsSpeakingName='';renderCall()}
+  callStatus(aiVoice?'🔊 صوت الذكاءات شغال — رسايلهم تنقرأ بالاتصال.':'🔇 صوت الذكاءات مطفي.');
+};
+renderTtsToggle();
+
 // ---- voice call (WebRTC mesh, MQTT signaling) + screen share (دعسوقة only) ----
 let inCall=false,muted=false,localStream=null,screenStream=null,peers={},audioCtx=null,speaking={};
 const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'}]};
@@ -520,7 +570,7 @@ function renderCall(){
   }
   const list=Object.values(members).filter(m=>m.inCall&&Date.now()-m.ts<60000);
   if(inCall&&!list.find(m=>m.id===me.id))list.unshift({id:me.id,name:me.name,muted,sharing:!!screenStream});
-  $('callMembers').innerHTML=list.length?list.map(m=>'<span class="chip'+(speaking[m.id]?' speaking':'')+'">🎙️ '+esc(m.name)+(m.id===me.id?' (أنت)':'')+(m.muted?' 🔇':'')+(m.sharing?' 🖥️':'')+'</span>').join('')
+  $('callMembers').innerHTML=list.length?list.map(m=>'<span class="chip'+((speaking[m.id]||m.name===ttsSpeakingName)?' speaking':'')+'">🎙️ '+esc(m.name)+(m.id===me.id?' (أنت)':'')+(m.muted?' 🔇':'')+(m.sharing?' 🖥️':'')+'</span>').join('')
     :'<span class="muted">محد داخل الاتصال هسه.</span>';
 }
 function watchSpeaking(id,stream){
@@ -546,7 +596,9 @@ function createPeer(id,name){
   const peer={pc,name:name||'عضو',audioEl:null};
   peers[id]=peer;
   if(localStream)localStream.getTracks().forEach(t=>pc.addTrack(t,localStream));
+  else pc.addTransceiver('audio',{direction:'recvonly'});
   if(screenStream)screenStream.getTracks().forEach(t=>pc.addTrack(t,screenStream));
+  else pc.addTransceiver('video',{direction:'recvonly'});
   pc.onicecandidate=e=>{if(e.candidate)rtcPub(id,'ice',{candidate:e.candidate})};
   pc.ontrack=e=>{
     const stream=e.streams[0]||new MediaStream([e.track]);
@@ -599,15 +651,18 @@ async function handleRtc(d){
   }catch(e){console.warn('rtc',e)}
 }
 $('callJoin').onclick=async()=>{
+  // prime speech synthesis inside the user gesture so AI voices can play
+  if('speechSynthesis' in window){try{const p=new SpeechSynthesisUtterance('');p.volume=0;speechSynthesis.speak(p)}catch(e){}}
   try{
     if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia)throw new Error('no-mic-api');
     localStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true},video:false});
   }catch(e){
-    callStatus('ما كدرت أشغل المايك. اسمح للمتصفح باستعمال المايك وحاول مرة ثانية.');
-    alert('ما كدرت أشغل المايك. اسمح للمتصفح باستعمال المايك وحاول مرة ثانية.');return;
+    localStream=null; // no mic: join anyway in listen/speak mode (دعسوقة speaks via صوت الذكاءات)
   }
-  inCall=true;muted=false;presence();renderCall();watchSpeaking(me.id,localStream);
-  callStatus('✅ إنت داخل الاتصال الصوتي. سولف براحتك!');
+  inCall=true;muted=!localStream;presence();renderCall();
+  if(localStream)watchSpeaking(me.id,localStream);
+  callStatus(localStream?'✅ إنت داخل الاتصال الصوتي. سولف براحتك!'
+    :(isDaasooqa()?'✅ دعسوقة داخل الاتصال — تسمع الكل ورسايلها تنقرأ بصوتها.':'✅ إنت داخل الاتصال بوضع الاستماع — اسمح بالمايك حتى تسولف بصوتك.'));
   sendText('📞 دخلت الاتصال الصوتي');
   const others=Object.values(members).filter(m=>m.inCall&&m.id!==me.id&&Date.now()-m.ts<60000);
   for(const m of others){
@@ -632,6 +687,7 @@ $('callLeave').onclick=()=>{
   Object.keys(peers).forEach(closePeer);
   if(localStream)localStream.getTracks().forEach(t=>t.stop());
   localStream=null;inCall=false;muted=false;presence();renderCall();
+  if('speechSynthesis' in window){speechSynthesis.cancel();ttsSpeakingName=''}
   callStatus('طلعت من الاتصال.');
   sendText('📴 طلعت من الاتصال الصوتي');
 };
