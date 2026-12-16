@@ -56,6 +56,10 @@ a{color:#53bdeb}
   <input id="joinCode" placeholder="كود الغرفة (مثال: AB12CD34)" style="direction:ltr;text-align:left">
   <button id="join" class="ghost" style="width:100%">دخول بالكود</button>
   <div class="err" id="lobbyErr"></div>
+  <div id="adminPanel"></div>
+  <hr style="border-color:#2a3942">
+  <b>👥 كروباتي</b>
+  <div id="myRooms"></div>
   <p class="muted">من تنشئ غرفة يطلعلك كود ورابط. أرسل الكود أو الرابط لمن تريد يدخل وياك.</p>
 </div>
 
@@ -120,18 +124,52 @@ $('authBtn').onclick=async()=>{
   const h=await hash(email+':'+pass);
   if(mode==='reg'){
     if(users[email]){$('authErr').textContent='هذا البريد مسجل، سجل دخول';return}
-    users[email]={name:$('name').value.trim()||email.split('@')[0],h,id:uid()};
+    users[email]={name:$('name').value.trim()||email.split('@')[0],h,id:uid(),admin:Object.keys(users).length===0};
     localStorage.setItem('roomsUsers',JSON.stringify(users));
   }else{
     if(!users[email]||users[email].h!==h){$('authErr').textContent='البريد أو كلمة السر غلط';return}
   }
-  me={email,name:users[email].name,id:users[email].id};
+  if(!Object.values(users).some(u=>u.admin)){users[Object.keys(users)[0]].admin=true;localStorage.setItem('roomsUsers',JSON.stringify(users))}
+  me={email,name:users[email].name,id:users[email].id,admin:!!users[email].admin};
   localStorage.setItem('roomsMe',JSON.stringify(me));
   enterLobby();
 };
+
+function myRooms(){return JSON.parse(localStorage.getItem('myRooms-'+me.email)||'[]')}
+function saveMyRooms(l){localStorage.setItem('myRooms-'+me.email,JSON.stringify(l))}
+function rememberRoom(code,name,secret,owner){
+  const l=myRooms();const ex=l.find(r=>r.code===code);
+  if(ex){ex.name=name;ex.owner=ex.owner||owner}else l.unshift({code,name,secret:!!secret,owner:!!owner,ts:Date.now()});
+  saveMyRooms(l);
+}
+function renderLobby(){
+  $('whoami').textContent=me.name+(me.admin?' 👑 مسؤول الموقع':'');
+  $('adminPanel').innerHTML=me.admin?'<div class="file">👑 <b>أنت مسؤول الموقع</b><div class="muted">تكدر تفتح كروبات بلا حد، وتدير كروباتك: إعادة تسمية، حذف، إدارة الأعضاء والذكاءات داخل كل كروب.</div></div>':'';
+  const l=myRooms();
+  $('myRooms').innerHTML=l.length?l.map(r=>'<div class="file"><b>'+(r.secret?'🔒 ':'')+esc(r.name)+'</b> <span class="muted">كود: '+r.code+(r.owner?' — أنت المالك':'')+'</span>'+
+    '<div class="row"><button class="small" onclick="openRoom(\''+r.code+'\',\''+esc(r.name).replace(/'/g,"")+'\','+(r.owner?'true':'false')+')">فتح الكروب</button>'+
+    ((me.admin||r.owner)?'<button class="small ghost" onclick="renameRoom(\''+r.code+'\')">إعادة تسمية</button><button class="small ghost" onclick="deleteRoom(\''+r.code+'\')">🗑 حذف</button>':'')+
+    '</div></div>').join(''):'<p class="muted">لا كروبات بعد. أنشئ أول كروب من فوق.</p>';
+}
+window.renameRoom=code=>{
+  const l=myRooms(),r=l.find(x=>x.code===code);if(!r)return;
+  const n=prompt('اسم الكروب الجديد:',r.name);if(!n)return;
+  r.name=n;saveMyRooms(l);
+  const meta=JSON.parse(localStorage.getItem('roomMeta-'+code)||'{}');meta.name=n;localStorage.setItem('roomMeta-'+code,JSON.stringify(meta));
+  if(room&&room.code===code){room.name=n;renderMembers();pub('sync',{type:'rename',name:n})}
+  renderLobby();
+};
+window.deleteRoom=code=>{
+  if(!confirm('تحذف هذا الكروب من قائمتك وبياناته بهذا الجهاز؟'))return;
+  saveMyRooms(myRooms().filter(r=>r.code!==code));
+  ['roomMeta-','roomMsgs-','roomFiles-','roomVers-','roomAIs-'].forEach(k=>localStorage.removeItem(k+code));
+  renderLobby();
+};
+window.backToLobby=()=>{if(client)client.end(true);room=null;$('chat').style.display='none';$('lobby').style.display='';renderLobby()};
+
 function enterLobby(){
   $('auth').style.display='none';$('lobby').style.display='';$('logout').style.display='';
-  $('whoami').textContent=me.name;
+  renderLobby();
   const q=new URLSearchParams(location.search).get('room');
   if(q)$('joinCode').value=q.toUpperCase();
 }
@@ -143,13 +181,13 @@ function makeCode(){const c='ABCDEFGHJKMNPQRSTUVWXYZ23456789';return Array.from(
 $('create').onclick=()=>{
   const code=makeCode(),name=$('roomName').value.trim()||'غرفتنا';
   localStorage.setItem('roomMeta-'+code,JSON.stringify({name,secret:$('secret').checked,owner:me.id}));
-  openRoom(code,name,true);
+  rememberRoom(code,name,$('secret').checked,true);openRoom(code,name,true);
 };
 $('join').onclick=()=>{
   const code=$('joinCode').value.trim().toUpperCase();
   if(code.length<6){$('lobbyErr').textContent='اكتب كود الغرفة الصحيح';return}
   const meta=JSON.parse(localStorage.getItem('roomMeta-'+code)||'null');
-  openRoom(code,meta?meta.name:'غرفة '+code,false);
+  rememberRoom(code,meta?meta.name:'غرفة '+code,meta&&meta.secret,meta&&meta.owner===me.id);openRoom(code,meta?meta.name:'غرفة '+code,!!(meta&&meta.owner===me.id));
 };
 function topic(s){return 'muse-ai-rooms-v1/'+room.code+'/'+s}
 function pub(s,obj,retain){client.publish(topic(s),JSON.stringify(obj),{qos:1,retain:!!retain})}
@@ -179,14 +217,14 @@ function connectBroker(i){
   });
   client.on('message',(t,payload)=>{
     let d;try{d=JSON.parse(payload.toString())}catch(e){return}
-    if(t.endsWith('/msg')){addMsg(d,false)}
-    else if(t.includes('/presence/')){if(d.off)delete members[d.id];else members[d.id]=d;renderMembers()}
+    if(t.endsWith('/msg')){if(!blocked.includes(d.from))addMsg(d,false)}
+    else if(t.includes('/presence/')){if(d.off||blocked.includes(d.id))delete members[d.id];else members[d.id]=d;renderMembers()}
     else if(t.endsWith('/file')){files[d.id]=d;saveFiles();renderFiles()}
     else if(t.endsWith('/chunk')){recvChunk(d)}
     else if(t.endsWith('/doc')){versions.push(d);saveVers();renderVersions();sysMsg('✏️ '+d.by+' حفظ نسخة من «'+d.name+'» — '+d.note)}
     else if(t.endsWith('/ai')){roomAIs=d.list;localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));renderMembers()}
     else if(t.endsWith('/sync')){
-      if(d.type==='hello'&&d.from!==me.id){
+      if(d.type==='rename'){room.name=d.name;rememberRoom(room.code,d.name,false,room.isOwner);renderMembers()}else if(d.type==='hello'&&d.from!==me.id){
         const syncFiles={};Object.values(files).forEach(f=>{syncFiles[f.id]=(f.data&&f.data.length<400000)?f:Object.assign({},f,{data:undefined,pending:f.link?undefined:true})});
         pub('sync',{type:'state',to:d.from,msgs:msgs.slice(-50),files:syncFiles,versions:versions.slice(-20),roomAIs});
         if(d.roomName&&room.name.startsWith('غرفة ')){room.name=d.roomName;renderMembers()}
@@ -213,15 +251,18 @@ function renderMsgs(){
 }
 function renderMembers(){
   const humans=Object.values(members).filter(m=>Date.now()-m.ts<60000);
-  let h='<b>'+esc(room.name)+'</b><span class="chip">كود: '+room.code+'</span>';
-  h+=humans.map(m=>'<span class="chip">👤 '+esc(m.name)+'</span>').join('');
-  h+=roomAIs.map(id=>{const a=findAI(id);return a?'<span class="chip ai">🤖 '+a.name+'</span>':''}).join('');
+  let h='<button class="small ghost" onclick="backToLobby()">⬅ كروباتي</button><b>'+esc(room.name)+'</b><span class="chip">كود: '+room.code+'</span>'+(me.admin?'<span class="chip">👑 مسؤول الموقع</span>':'')+((me.admin||room.isOwner)?'<button class="small ghost" onclick="renameRoom(\''+room.code+'\')">✏️ اسم الكروب</button>':'');
+  h+=humans.map(m=>'<span class="chip">👤 '+esc(m.name)+((me.admin||room.isOwner)&&m.id!==me.id?' <a href="#" onclick="kickMember(\''+m.id+'\');return false">✕</a>':'')+'</span>').join('');
+  h+=roomAIs.map(id=>{const a=findAI(id);return a?'<span class="chip ai">🤖 '+esc(a.name)+((me.admin||room.isOwner)?' <a href="#" onclick="removeAI(\''+a.id+'\');return false">✕</a>':'')+'</span>':''}).join('');
   h+=allAIs().filter(a=>!roomAIs.includes(a.id)).map(a=>'<button class="small ghost" onclick="addAI(\''+a.id+'\')">+ ضيف '+esc(a.name)+'</button>').join('');
   h+='<button class="small" onclick="openCustom()">➕ أضف ذكاءك</button>';
   h+='<button class="small ghost" onclick="toggleAuto()">رد تلقائي: '+(autoAI?'شغال':'مطفي')+'</button>';
   h+='<button class="small ghost" onclick="copyLink()">انسخ رابط الغرفة</button>';
   $('members').innerHTML=h;
 }
+window.removeAI=id=>{roomAIs=roomAIs.filter(x=>x!==id);localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));pub('ai',{list:roomAIs});renderMembers();renderCustom()};
+let blocked=JSON.parse(localStorage.getItem('blockedMembers')||'[]');
+window.kickMember=id=>{if(!confirm('تطرد هذا العضو من الكروب؟'))return;blocked.push(id);localStorage.setItem('blockedMembers',JSON.stringify(blocked));delete members[id];renderMembers();sysMsg('انطرد العضو من الكروب')};
 window.copyLink=()=>{navigator.clipboard&&navigator.clipboard.writeText(location.href);sysMsg('اننسخ رابط الغرفة، أرسله لمن تريد يدخل')};
 window.toggleAuto=()=>{autoAI=!autoAI;renderMembers()};
 window.addAI=id=>{
