@@ -113,7 +113,7 @@ body {
 <script>
 // Payload loader: wasm+pck are stored gzip+base64 in parts (GitHub Pages text push limit)
 window.__cursePayload = (async () => {
-  const parts = ["payload.part-00", "payload.part-01", "payload.part-02", "payload.part-03", "payload.part-04", "payload.part-05", "payload.part-06", "payload.part-07", "payload.part-08", "payload.part-09"];
+  const parts = ["payload.part-00", "payload.part-01", "payload.part-02", "payload.part-03", "payload.part-04", "payload.part-05", "payload.part-06", "payload.part-07", "payload.part-08", "payload.part-09", "payload.part-10", "payload.part-11", "payload.part-12", "payload.part-13", "payload.part-14"];
   let b64 = '';
   for (const p of parts) { const r = await fetch(p); if(!r.ok) throw new Error('payload '+p+' '+r.status); b64 += await r.text(); }
   const bin = atob(b64.trim()); b64 = null;
@@ -134,7 +134,7 @@ window.__cursePayload = (async () => {
 </script>
 <script src="index.js"></script>
 		<script>
-const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":11324112,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
+const GODOT_CONFIG = {"args":[],"canvasResizePolicy":2,"ensureCrossOriginIsolationHeaders":false,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":23855744,"index.wasm":43699190},"focusCanvas":true,"gdextensionLibs":[]};
 const GODOT_THREADS_ENABLED = false;
 const engine = new Engine(GODOT_CONFIG);
 
