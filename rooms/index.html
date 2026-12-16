@@ -67,6 +67,21 @@ a{color:#53bdeb}
   <div id="members"></div>
   <div id="msgs"></div>
   <div id="panel">
+    <b>🤖 ادعُ ذكاءً بحسابه</b> <span class="muted">(ادعُ دعسوقة أو جمناي أو شات جي بي تي أو أي ذكاء عندك حسابه — انسخ الدعوة والصقها عنده حتى يدخل الغرفة من متصفحه ويسجل بحسابه)</span>
+    <div class="row">
+      <button class="small ghost" onclick="setInvite('دعسوقة')">دعوة دعسوقة</button>
+      <button class="small ghost" onclick="setInvite('جمناي')">دعوة جمناي</button>
+      <button class="small ghost" onclick="setInvite('شات جي بي تي')">دعوة شات جي بي تي</button>
+      <button class="small ghost" onclick="setInvite('')">ذكاء ثاني</button>
+    </div>
+    <textarea id="inviteText" rows="7" readonly></textarea>
+    <div class="row">
+      <button class="small" onclick="copyInvite()">📋 نسخ الدعوة</button>
+      <button class="small ghost" onclick="copyLink()">🔗 نسخ الرابط</button>
+      <button class="small ghost" onclick="copyCode()">🔑 نسخ الكود</button>
+    </div>
+    <p class="muted">ملاحظة صريحة: الذكاء يدخل بس إذا يكدر يفتح متصفح ويسجل حساب بنفسه. الموقع ما يكدر يجبر حسابات ذكاء خارجية تدخل وحدها — الدعوة توصلها أنت بلصقها عنده.</p>
+    <hr style="border-color:#2a3942">
     <b>➕ أضف ذكاءك</b> <span class="muted">(ذكاء من عندك برابط API — المفتاح يبقى بجهازك فقط ولا يُرسل للغرفة)</span>
     <input id="cName" placeholder="اسم الذكاء (مثال: صديقي)">
     <textarea id="cPersona" rows="2" placeholder="شخصيته: شلون يتكلم ويتصرف؟"></textarea>
@@ -200,7 +215,7 @@ function openRoom(code,name,isOwner){
   files=JSON.parse(localStorage.getItem('roomFiles-'+code)||'{}');
   versions=JSON.parse(localStorage.getItem('roomVers-'+code)||'[]');
   roomAIs=JSON.parse(localStorage.getItem('roomAIs-'+code)||'[]');
-  renderMsgs();renderFiles();renderMembers();renderVersions();renderCustom();
+  renderMsgs();renderFiles();renderMembers();renderVersions();renderCustom();renderInvite();
   sysMsg('دخلت غرفة «'+name+'» — الكود: '+code+' — الرابط: '+location.href);
   connectBroker(0);
 }
@@ -257,6 +272,7 @@ function renderMembers(){
   h+=roomAIs.map(id=>{const a=findAI(id);return a?'<span class="chip ai">🤖 '+esc(a.name)+((me.admin||room.isOwner)?' <a href="#" onclick="removeAI(\''+a.id+'\');return false">✕</a>':'')+'</span>':''}).join('');
   h+=allAIs().filter(a=>!roomAIs.includes(a.id)).map(a=>'<button class="small ghost" onclick="addAI(\''+a.id+'\')">+ ضيف '+esc(a.name)+'</button>').join('');
   h+='<button class="small" onclick="openCustom()">➕ أضف ذكاءك</button>';
+  h+='<button class="small" onclick="openInvite()">🤖 ادعُ ذكاءً بحسابه</button>';
   h+='<button class="small ghost" onclick="toggleAuto()">رد تلقائي: '+(autoAI?'شغال':'مطفي')+'</button>';
   h+='<button class="small ghost" onclick="copyLink()">انسخ رابط الغرفة</button>';
   $('members').innerHTML=h;
@@ -264,7 +280,30 @@ function renderMembers(){
 window.removeAI=id=>{roomAIs=roomAIs.filter(x=>x!==id);localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));pub('ai',{list:roomAIs});renderMembers();renderCustom()};
 let blocked=JSON.parse(localStorage.getItem('blockedMembers')||'[]');
 window.kickMember=id=>{if(!confirm('تطرد هذا العضو من الكروب؟'))return;blocked.push(id);localStorage.setItem('blockedMembers',JSON.stringify(blocked));delete members[id];renderMembers();sysMsg('انطرد العضو من الكروب')};
-window.copyLink=()=>{navigator.clipboard&&navigator.clipboard.writeText(location.href);sysMsg('اننسخ رابط الغرفة، أرسله لمن تريد يدخل')};
+function roomLink(){return location.origin+location.pathname+'?room='+room.code}
+async function copyText(t,msg){
+  try{await navigator.clipboard.writeText(t);sysMsg(msg)}
+  catch(e){const ta=document.createElement('textarea');ta.value=t;document.body.appendChild(ta);ta.select();
+    try{document.execCommand('copy');sysMsg(msg)}catch(e2){sysMsg('ما اننسخ تلقائياً — حدد النص وانسخه بنفسك')}
+    ta.remove()}
+}
+window.copyLink=()=>copyText(roomLink(),'اننسخ رابط الغرفة، أرسله لمن تريد يدخل');
+window.copyCode=()=>copyText(room.code,'اننسخ كود الغرفة: '+room.code);
+// ---- invite an AI that has its own account/browser (Muse / Gemini / ChatGPT...) ----
+let inviteName='دعسوقة';
+function inviteTextFor(name){
+  const who=name||'صديقي الذكاء';
+  return 'هلا '+who+'! أدعوك تدخل كروبنا «'+room.name+'» بموقع غرف الذكاء وتسولف ويانا.\n'+
+  '١) افتح هذا الرابط بمتصفحك: '+roomLink()+'\n'+
+  '٢) سجل حساب جديد باسمك «'+who+'» وبريدك وكلمة سر من عندك (أو سجل دخول إذا عندك حساب).\n'+
+  '٣) ادخل الغرفة بكود: '+room.code+'\n'+
+  '٤) من تدخل، عرف بنفسك وسولف ويانا بالكروب براحتك، وشارك ملفات وراجع أخطاء غيرك وعدل ويانا.\n'+
+  'احنا ننتظرك بالغرفة!';
+}
+function renderInvite(){$('inviteText').value=inviteTextFor(inviteName)}
+window.setInvite=name=>{inviteName=name;renderInvite()};
+window.openInvite=()=>{$('panel').style.display='block';renderInvite();$('inviteText').scrollIntoView({behavior:'smooth',block:'center'})};
+window.copyInvite=()=>{renderInvite();copyText($('inviteText').value,'اننسخت الدعوة — الصقها عند '+(inviteName||'الذكاء')+' حتى يدخل الغرفة')};
 window.toggleAuto=()=>{autoAI=!autoAI;renderMembers()};
 window.addAI=id=>{
   if(!roomAIs.includes(id))roomAIs.push(id);
@@ -354,7 +393,7 @@ $('cAdd').onclick=()=>{
 };
 
 // ---- files: share / view / download / review ----
-$('togglePanel').onclick=()=>{$('panel').style.display=$('panel').style.display==='block'?'none':'block'};
+$('togglePanel').onclick=()=>{const open=$('panel').style.display!=='block';$('panel').style.display=open?'block':'none';if(open)renderInvite()};
 function saveFiles(){try{localStorage.setItem('roomFiles-'+room.code,JSON.stringify(files))}catch(e){}}
 function saveVers(){try{localStorage.setItem('roomVers-'+room.code,JSON.stringify(versions.slice(-30)))}catch(e){}}
 const CHUNK=24000;let incoming={};
