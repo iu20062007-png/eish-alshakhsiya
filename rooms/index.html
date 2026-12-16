@@ -63,8 +63,10 @@ a{color:#53bdeb}
   <div id="members"></div>
   <div id="msgs"></div>
   <div id="panel">
-    <b>📁 ملفات الغرفة</b> <span class="muted">(الحد ٢٠٠ كيلوبايت للملف)</span>
+    <b>📁 ملفات الغرفة</b> <span class="muted">(بدون حد حجم — الملفات الكبيرة تُرسل أجزاء وتاخذ وقت، والأضخم شاركه برابط)</span>
     <input type="file" id="filePick">
+    <div class="row"><input id="linkUrl" placeholder="أو الصق رابط ملف (Google Drive وغيره)" style="flex:1;direction:ltr;text-align:left"><button id="shareLink" class="small">شارك الرابط</button></div>
+    <div id="upProg" class="muted"></div>
     <div id="files"></div>
     <hr style="border-color:#2a3942">
     <b>✏️ محرر مشترك</b> <span class="muted" id="docInfo"></span>
@@ -157,7 +159,7 @@ function connectBroker(i){
   let opened=false;
   client.on('error',()=>{if(!opened&&i<3){client.end(true);connectBroker(i+1)}});
   client.on('connect',()=>{opened=true;sysMsg('✅ متصل بالغرفة مباشرة');
-    client.subscribe([topic('msg'),topic('presence/+'),topic('file'),topic('doc'),topic('ai'),topic('sync')]);
+    client.subscribe([topic('msg'),topic('presence/+'),topic('file'),topic('chunk'),topic('doc'),topic('ai'),topic('sync')]);
     pub('presence/'+me.id,{id:me.id,name:me.name,ts:Date.now()},true);
     pub('sync',{type:'hello',from:me.id,name:me.name,roomName:name});
     setInterval(()=>pub('presence/'+me.id,{id:me.id,name:me.name,ts:Date.now()},true),20000);
@@ -167,11 +169,13 @@ function connectBroker(i){
     if(t.endsWith('/msg')){addMsg(d,false)}
     else if(t.includes('/presence/')){if(d.off)delete members[d.id];else members[d.id]=d;renderMembers()}
     else if(t.endsWith('/file')){files[d.id]=d;saveFiles();renderFiles()}
+    else if(t.endsWith('/chunk')){recvChunk(d)}
     else if(t.endsWith('/doc')){versions.push(d);saveVers();renderVersions();sysMsg('✏️ '+d.by+' حفظ نسخة من «'+d.name+'» — '+d.note)}
     else if(t.endsWith('/ai')){roomAIs=d.list;localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));renderMembers()}
     else if(t.endsWith('/sync')){
       if(d.type==='hello'&&d.from!==me.id){
-        pub('sync',{type:'state',to:d.from,msgs:msgs.slice(-50),files,versions:versions.slice(-20),roomAIs});
+        const syncFiles={};Object.values(files).forEach(f=>{syncFiles[f.id]=(f.data&&f.data.length<400000)?f:Object.assign({},f,{data:undefined,pending:f.link?undefined:true})});
+        pub('sync',{type:'state',to:d.from,msgs:msgs.slice(-50),files:syncFiles,versions:versions.slice(-20),roomAIs});
         if(d.roomName&&room.name.startsWith('غرفة ')){room.name=d.roomName;renderMembers()}
       }else if(d.type==='state'&&d.to===me.id){
         d.msgs.forEach(m=>addMsg(m,false,true));
@@ -247,31 +251,70 @@ async function maybeAI(m){
 $('togglePanel').onclick=()=>{$('panel').style.display=$('panel').style.display==='block'?'none':'block'};
 function saveFiles(){try{localStorage.setItem('roomFiles-'+room.code,JSON.stringify(files))}catch(e){}}
 function saveVers(){try{localStorage.setItem('roomVers-'+room.code,JSON.stringify(versions.slice(-30)))}catch(e){}}
+const CHUNK=24000;let incoming={};
+function fmtSize(n){if(n>1073741824)return (n/1073741824).toFixed(2)+' GB';if(n>1048576)return (n/1048576).toFixed(1)+' MB';return Math.round(n/102.4)/10+' KB'}
 $('filePick').onchange=()=>{
   const f=$('filePick').files[0];if(!f)return;
-  if(f.size>200*1024){alert('الملف أكبر من ٢٠٠ كيلوبايت، هذا حد المشاركة المجاني');return}
+  if(f.size>50*1048576&&!confirm('الملف '+fmtSize(f.size)+' — الإرسال المباشر ياخذ وقت طويل. الأسرع ترفعه على Google Drive وتشارك رابطه. تكمل مباشر؟'))return;
   const r=new FileReader();
-  r.onload=()=>{
-    const d={id:uid(),name:f.name,size:f.size,by:me.name,ts:Date.now(),data:r.result};
-    files[d.id]=d;saveFiles();renderFiles();pub('file',d);
-    sendText('📁 شاركت ملف: '+f.name);
+  r.onload=async()=>{
+    const data=r.result,id=uid();
+    const d={id,name:f.name,size:f.size,by:me.name,ts:Date.now(),data};
+    files[id]=d;saveFiles();renderFiles();
+    const total=Math.ceil(data.length/CHUNK);
+    pub('file',{id,name:f.name,size:f.size,by:me.name,ts:d.ts,chunks:total,pending:true});
+    for(let i=0;i<total;i++){
+      pub('chunk',{id,i,total,part:data.slice(i*CHUNK,(i+1)*CHUNK)});
+      $('upProg').textContent='دا يرسل '+f.name+': '+Math.round((i+1)/total*100)+'%';
+      if(i%20===19)await new Promise(r2=>setTimeout(r2,60));
+    }
+    $('upProg').textContent='✅ انرسل '+f.name+' ('+fmtSize(f.size)+')';
+    sendText('📁 شاركت ملف: '+f.name+' ('+fmtSize(f.size)+')');
   };
   r.readAsDataURL(f);
+};
+function recvChunk(d){
+  if(files[d.id]&&files[d.id].data)return;
+  incoming[d.id]=incoming[d.id]||{parts:{},total:d.total};
+  incoming[d.id].parts[d.i]=d.part;
+  const got=Object.keys(incoming[d.id].parts).length;
+  $('upProg').textContent='دا يستلم ملف: '+Math.round(got/d.total*100)+'%';
+  if(got>=d.total){
+    let data='';for(let i=0;i<d.total;i++)data+=incoming[d.id].parts[i];
+    delete incoming[d.id];
+    if(files[d.id]){files[d.id].data=data;delete files[d.id].pending}
+    saveFiles();renderFiles();$('upProg').textContent='✅ وصل الملف كامل';
+  }
+}
+$('shareLink').onclick=()=>{
+  const url=$('linkUrl').value.trim();if(!/^https?:\/\//.test(url)){alert('الصق رابط صحيح');return}
+  const m=url.match(/drive\.google\.com\/file\/d\/([\w-]+)/)||url.match(/[?&]id=([\w-]+)/);
+  const d={id:uid(),name:m?'ملف Google Drive':'رابط ملف',size:0,by:me.name,ts:Date.now(),link:url,
+    preview:m?'https://drive.google.com/file/d/'+m[1]+'/preview':null,
+    download:m?'https://drive.google.com/uc?export=download&id='+m[1]:url};
+  files[d.id]=d;saveFiles();renderFiles();pub('file',d);$('linkUrl').value='';
+  sendText('🔗 شاركت رابط ملف: '+url);
 };
 function fileText(d){
   try{return decodeURIComponent(escape(atob(d.data.split(',')[1])))}catch(e){return ''}
 }
 function renderFiles(){
   const list=Object.values(files).sort((a,b)=>b.ts-a.ts);
-  $('files').innerHTML=list.length?list.map(d=>
-    '<div class="file"><b>📄 '+esc(d.name)+'</b> <span class="muted">'+Math.round(d.size/102.4)/10+' KB — من '+esc(d.by)+'</span>'+
-    '<div class="row"><a href="'+d.data+'" download="'+esc(d.name)+'"><button class="small ghost">تنزيل</button></a>'+
+  $('files').innerHTML=list.length?list.map(d=>{
+    if(d.link)return '<div class="file"><b>🔗 '+esc(d.name)+'</b> <span class="muted">من '+esc(d.by)+'</span>'+
+      '<div class="row"><a href="'+esc(d.download)+'" target="_blank"><button class="small ghost">تنزيل</button></a>'+
+      '<a href="'+esc(d.link)+'" target="_blank"><button class="small ghost">فتح الرابط</button></a>'+
+      (d.preview?'<button class="small ghost" onclick="previewLink(\''+d.id+'\')">معاينة</button>':'')+'</div>'+
+      '<div id="view-'+d.id+'"></div></div>';
+    return '<div class="file"><b>📄 '+esc(d.name)+'</b> <span class="muted">'+fmtSize(d.size)+' — من '+esc(d.by)+(d.pending&&!d.data?' — دا يوصل...':'')+'</span>'+
+    (d.data?'<div class="row"><a href="'+d.data+'" download="'+esc(d.name)+'"><button class="small ghost">تنزيل</button></a>'+
     '<button class="small ghost" onclick="viewFile(\''+d.id+'\')">عرض</button>'+
     '<button class="small ghost" onclick="editFile(\''+d.id+'\')">تعديل بالمحرر</button>'+
-    '<button class="small" onclick="reviewFile(\''+d.id+'\')">🤖 راجع الملف</button></div>'+
-    '<div id="view-'+d.id+'"></div></div>').join(''):'<p class="muted">لا ملفات بعد. اختر ملف من فوق حتى تشاركه.</p>';
+    '<button class="small" onclick="reviewFile(\''+d.id+'\')">🤖 راجع الملف</button></div>':'')+
+    '<div id="view-'+d.id+'"></div></div>'}).join(''):'<p class="muted">لا ملفات بعد. اختر ملف من فوق حتى تشاركه.</p>';
 }
 window.viewFile=id=>{const d=files[id];$('view-'+id).innerHTML='<pre class="view">'+esc(fileText(d).slice(0,8000))+'</pre>'};
+window.previewLink=id=>{const d=files[id];$('view-'+id).innerHTML='<iframe src="'+esc(d.preview)+'" style="width:100%;height:320px;border:0;border-radius:10px"></iframe>'};
 window.editFile=id=>{const d=files[id];$('docName').value=d.name;$('editor').value=fileText(d);$('docInfo').textContent='دا تعدل: '+d.name};
 window.reviewFile=async id=>{
   const d=files[id];await reviewContent(d.name,fileText(d));
