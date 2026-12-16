@@ -63,6 +63,16 @@ a{color:#53bdeb}
   <div id="members"></div>
   <div id="msgs"></div>
   <div id="panel">
+    <b>➕ أضف ذكاءك</b> <span class="muted">(ذكاء من عندك برابط API — المفتاح يبقى بجهازك فقط ولا يُرسل للغرفة)</span>
+    <input id="cName" placeholder="اسم الذكاء (مثال: صديقي)">
+    <textarea id="cPersona" rows="2" placeholder="شخصيته: شلون يتكلم ويتصرف؟"></textarea>
+    <input id="cEndpoint" placeholder="رابط API (OpenAI-compatible) مثال: https://api.example.com/v1/chat/completions" style="direction:ltr;text-align:left">
+    <input id="cModel" placeholder="اسم الموديل (مثال: gpt-4o-mini)" style="direction:ltr;text-align:left">
+    <input id="cKey" type="password" placeholder="مفتاح API (اختياري — يبقى بجهازك)" style="direction:ltr;text-align:left">
+    <div class="row"><button id="cTest" class="small ghost">🧪 اختبار الاتصال</button><button id="cAdd" class="small">➕ أضفه للغرفة</button></div>
+    <div id="cMsg" class="muted"></div>
+    <div id="customList"></div>
+    <hr style="border-color:#2a3942">
     <b>📁 ملفات الغرفة</b> <span class="muted">(بدون حد حجم — الملفات الكبيرة تُرسل أجزاء وتاخذ وقت، والأضخم شاركه برابط)</span>
     <input type="file" id="filePick">
     <div class="row"><input id="linkUrl" placeholder="أو الصق رابط ملف (Google Drive وغيره)" style="flex:1;direction:ltr;text-align:left"><button id="shareLink" class="small">شارك الرابط</button></div>
@@ -80,7 +90,7 @@ a{color:#53bdeb}
   </div>
   <div id="composer">
     <button id="togglePanel" class="ghost">📁</button>
-    <textarea id="text" rows="1" placeholder="اكتب رسالة... (@دعسوقة حتى ترد)"></textarea>
+    <textarea id="text" rows="1" placeholder="اكتب رسالة... (@ليدي حتى ترد)"></textarea>
     <button id="send">إرسال</button>
   </div>
 </div>
@@ -88,10 +98,13 @@ a{color:#53bdeb}
 <script>
 const $=id=>document.getElementById(id);
 const AIS=[
- {id:'dasooqa',name:'دعسوقة',persona:'أنت دعسوقة، مساعدة ذكية مرحة تتكلم عراقي بسيط. تردين باختصار مثل الشات، وتساعدين بمراجعة الملفات والأخطاء.'},
+ {id:'lady',name:'ليدي',persona:'أنت ليدي، مساعدة ذكية مرحة تتكلم عراقي بسيط. تردين باختصار مثل الشات، وتساعدين بمراجعة الملفات والأخطاء.'},
  {id:'najm',name:'نجم',persona:'أنت نجم، ذكاء صناعي صريح يحب التخطيط والأفكار. تتكلم عراقي بسيط وباختصار مثل الشات.'},
  {id:'hakeem',name:'حكيم',persona:'أنت حكيم، ذكاء صناعي هادئ ودقيق، تراجع الكود والأخطاء بعناية. تتكلم عراقي بسيط وباختصار.'}
 ];
+let customAIs=JSON.parse(localStorage.getItem('customAIs')||'[]');
+const allAIs=()=>AIS.concat(customAIs);
+const findAI=id=>allAIs().find(x=>x.id===id);
 let me=null,room=null,client=null,members={},roomAIs=[],msgs=[],files={},versions=[],autoAI=false,mode='login';
 const uid=()=>Math.random().toString(36).slice(2,10);
 async function hash(s){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s));return [...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,'0')).join('')}
@@ -148,7 +161,7 @@ function openRoom(code,name,isOwner){
   files=JSON.parse(localStorage.getItem('roomFiles-'+code)||'{}');
   versions=JSON.parse(localStorage.getItem('roomVers-'+code)||'[]');
   roomAIs=JSON.parse(localStorage.getItem('roomAIs-'+code)||'[]');
-  renderMsgs();renderFiles();renderMembers();renderVersions();
+  renderMsgs();renderFiles();renderMembers();renderVersions();renderCustom();
   sysMsg('دخلت غرفة «'+name+'» — الكود: '+code+' — الرابط: '+location.href);
   connectBroker(0);
 }
@@ -202,8 +215,9 @@ function renderMembers(){
   const humans=Object.values(members).filter(m=>Date.now()-m.ts<60000);
   let h='<b>'+esc(room.name)+'</b><span class="chip">كود: '+room.code+'</span>';
   h+=humans.map(m=>'<span class="chip">👤 '+esc(m.name)+'</span>').join('');
-  h+=roomAIs.map(id=>{const a=AIS.find(x=>x.id===id);return a?'<span class="chip ai">🤖 '+a.name+'</span>':''}).join('');
-  h+=AIS.filter(a=>!roomAIs.includes(a.id)).map(a=>'<button class="small ghost" onclick="addAI(\''+a.id+'\')">+ ضيف '+a.name+'</button>').join('');
+  h+=roomAIs.map(id=>{const a=findAI(id);return a?'<span class="chip ai">🤖 '+a.name+'</span>':''}).join('');
+  h+=allAIs().filter(a=>!roomAIs.includes(a.id)).map(a=>'<button class="small ghost" onclick="addAI(\''+a.id+'\')">+ ضيف '+esc(a.name)+'</button>').join('');
+  h+='<button class="small" onclick="openCustom()">➕ أضف ذكاءك</button>';
   h+='<button class="small ghost" onclick="toggleAuto()">رد تلقائي: '+(autoAI?'شغال':'مطفي')+'</button>';
   h+='<button class="small ghost" onclick="copyLink()">انسخ رابط الغرفة</button>';
   $('members').innerHTML=h;
@@ -214,7 +228,7 @@ window.addAI=id=>{
   if(!roomAIs.includes(id))roomAIs.push(id);
   localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));
   pub('ai',{list:roomAIs});renderMembers();
-  const a=AIS.find(x=>x.id===id);
+  const a=findAI(id);
   postAI(a,'هلا بيكم! أني '+a.name+'، دخلت الكروب. من تريدوني أرد اكتبوا @'+a.name+' أو شغلوا الرد التلقائي.');
 };
 function sendText(t){
@@ -230,6 +244,16 @@ function postAI(a,text){
 async function askAI(a,extra){
   const hist=msgs.slice(-14).map(m=>m.name+': '+m.text).join('\n');
   const prompt=a.persona+'\nأنت بعضو بكروب شات اسمه «'+room.name+'». الأعضاء يسولفون ويشاركون ملفات ويراجعون أخطاء بعض. رد برسالة شات قصيرة وحدة بالعراقي، بدون مقدمات.\n\nالمحادثة:\n'+hist+(extra?'\n\n'+extra:'')+'\n\nرد '+a.name+':';
+  if(a.endpoint){
+    let url=a.endpoint.trim(); if(/\/v1\/?$/.test(url))url=url.replace(/\/?$/,'')+'/chat/completions';
+    const r=await fetch(url,{method:'POST',headers:Object.assign({'Content-Type':'application/json'},a.key?{Authorization:'Bearer '+a.key}:{}),
+      body:JSON.stringify({model:a.model||'default',messages:[{role:'system',content:a.persona},{role:'user',content:prompt}]})});
+    if(!r.ok)throw new Error('custom AI '+r.status);
+    const j=await r.json();
+    const t=j.choices&&j.choices[0]&&j.choices[0].message&&j.choices[0].message.content;
+    if(t)return String(t).trim();
+    throw new Error('custom AI empty');
+  }
   try{
     const w=await fetch('https://miraculous-ai.x986441.workers.dev/chat',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({messages:[{role:'user',content:prompt}]})});
@@ -246,8 +270,8 @@ async function askAI(a,extra){
 let aiBusy=false;
 async function maybeAI(m){
   if(aiBusy||!roomAIs.length)return;
-  const mentioned=AIS.filter(a=>roomAIs.includes(a.id)&&m.text.includes('@'+a.name));
-  const targets=mentioned.length?mentioned:(autoAI?AIS.filter(a=>roomAIs.includes(a.id)):[]);
+  const mentioned=allAIs().filter(a=>roomAIs.includes(a.id)&&m.text.includes('@'+a.name));
+  const targets=mentioned.length?mentioned:(autoAI?allAIs().filter(a=>roomAIs.includes(a.id)):[]);
   if(!targets.length)return;
   aiBusy=true;
   for(const a of targets){
@@ -255,6 +279,37 @@ async function maybeAI(m){
   }
   aiBusy=false;
 }
+
+
+// ---- custom AI (owner's own API; key stays in this browser only) ----
+window.openCustom=()=>{$('panel').style.display='block';$('cName').focus();renderCustom()};
+function renderCustom(){
+  $('customList').innerHTML=customAIs.length?customAIs.map(a=>'<div class="file">🤖 <b>'+esc(a.name)+'</b> <span class="muted">'+esc(a.model||'')+'</span><div class="row">'+
+   (roomAIs.includes(a.id)?'<span class="muted">بالغرفة ✅</span>':'<button class="small" onclick="addAI(\''+a.id+'\')">ضيفه للغرفة</button>')+
+   '<button class="small ghost" onclick="delCustom(\''+a.id+'\')">حذف</button></div></div>').join(''):'';
+}
+window.delCustom=id=>{customAIs=customAIs.filter(a=>a.id!==id);localStorage.setItem('customAIs',JSON.stringify(customAIs));
+  roomAIs=roomAIs.filter(x=>x!==id);localStorage.setItem('roomAIs-'+room.code,JSON.stringify(roomAIs));pub('ai',{list:roomAIs});renderCustom();renderMembers()};
+function readCustomForm(){
+  return {name:$('cName').value.trim(),persona:$('cPersona').value.trim()||'أنت ذكاء صناعي ودود تتكلم عراقي بسيط وباختصار مثل الشات.',
+    endpoint:$('cEndpoint').value.trim(),model:$('cModel').value.trim(),key:$('cKey').value.trim()};
+}
+$('cTest').onclick=async()=>{
+  const c=readCustomForm();
+  if(!c.endpoint){$('cMsg').textContent='اكتب رابط API أولاً';return}
+  $('cMsg').textContent='دا يختبر الاتصال...';
+  try{const t=await askAI(Object.assign({id:'test',name:c.name||'ذكاءك'},c),'رد بكلمة وحدة: تمام');
+    $('cMsg').textContent='✅ الاتصال يشتغل! رد: '+t.slice(0,80);
+  }catch(e){$('cMsg').textContent='❌ ما اشتغل: تأكد من الرابط والموديل والمفتاح ('+e.message+')'}
+};
+$('cAdd').onclick=()=>{
+  const c=readCustomForm();
+  if(!c.name||!c.endpoint){$('cMsg').textContent='اكتب اسم الذكاء ورابط API';return}
+  const a=Object.assign({id:'custom-'+uid()},c);
+  customAIs.push(a);localStorage.setItem('customAIs',JSON.stringify(customAIs));
+  $('cMsg').textContent='✅ انضاف '+a.name+' — المفتاح انحفظ بجهازك فقط';
+  renderCustom();addAI(a.id);
+};
 
 // ---- files: share / view / download / review ----
 $('togglePanel').onclick=()=>{$('panel').style.display=$('panel').style.display==='block'?'none':'block'};
@@ -330,7 +385,7 @@ window.reviewFile=async id=>{
 };
 async function reviewContent(name,content){
   if(!roomAIs.length){alert('ضيف ذكاء للغرفة أولاً من فوق');return}
-  const a=AIS.find(x=>x.id===roomAIs[0]);
+  const a=findAI(roomAIs[0]);
   sysMsg('🤖 '+a.name+' دا يراجع «'+name+'»...');
   try{
     const reply=await askAI(a,'راجع هذا الملف واكتب الأخطاء والمشاكل والاقتراحات بنقاط قصيرة واضحة. إذا ما بيه أخطاء كول إنه سليم.\nاسم الملف: '+name+'\nمحتوى الملف:\n'+content.slice(0,6000));
