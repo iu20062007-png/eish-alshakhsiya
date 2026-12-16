@@ -230,9 +230,18 @@ function postAI(a,text){
 async function askAI(a,extra){
   const hist=msgs.slice(-14).map(m=>m.name+': '+m.text).join('\n');
   const prompt=a.persona+'\nأنت بعضو بكروب شات اسمه «'+room.name+'». الأعضاء يسولفون ويشاركون ملفات ويراجعون أخطاء بعض. رد برسالة شات قصيرة وحدة بالعراقي، بدون مقدمات.\n\nالمحادثة:\n'+hist+(extra?'\n\n'+extra:'')+'\n\nرد '+a.name+':';
-  const r=await fetch('https://text.pollinations.ai/'+encodeURIComponent(prompt)+'');
-  if(!r.ok)throw new Error('AI '+r.status);
-  return (await r.text()).trim();
+  try{
+    const w=await fetch('https://miraculous-ai.x986441.workers.dev/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({messages:[{role:'user',content:prompt}]})});
+    if(w.ok){const j=await w.json();if(j.reply)return j.reply.trim()}
+  }catch(e){}
+  for(let i=0;i<3;i++){
+    const r=await fetch('https://text.pollinations.ai/'+encodeURIComponent(prompt));
+    const t=(await r.text()).trim();
+    if(r.ok&&t&&!t.startsWith('{'))return t;
+    await new Promise(r2=>setTimeout(r2,4000));
+  }
+  throw new Error('AI unavailable');
 }
 let aiBusy=false;
 async function maybeAI(m){
