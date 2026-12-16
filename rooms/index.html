@@ -186,7 +186,14 @@ section h3{margin:2px 0 8px}
 #msgs{height:46dvh;overflow-y:auto;padding:8px;background:#0d1117;border-radius:10px}
 .msg{max-width:84%;margin:6px 0;padding:8px 11px;border-radius:12px;background:#21262d;white-space:pre-wrap;word-break:break-word;line-height:1.6}
 .msg.me{margin-inline-start:auto;background:#1c4d2e}
-.msg .who{font-size:12px;color:#58a6ff;font-weight:bold}.msg .time{font-size:10px;color:#8b949e;text-align:left}
+.msg .who{font-size:12px;color:#58a6ff;font-weight:bold}
+.msg.ai-gemini{background:#123a5c;border:1px solid #2f6fb2;margin-inline-start:0}
+.msg.ai-gemini .who{color:#7cc4ff;font-size:14px}
+.msg.ai-chatgpt{background:#0f3d3a;border:1px solid #1f8a7a;margin-inline-start:0}
+.msg.ai-chatgpt .who{color:#5eead4;font-size:14px}
+.msg.ai-daasooqa{background:#4d1c2e;border:1px solid #b23a5e}
+.msg.ai-daasooqa .who{color:#ff8fab;font-size:14px}
+.msg .relay{font-size:10px;color:#8b949e;font-weight:normal}.msg .time{font-size:10px;color:#8b949e;text-align:left}
 .task{background:#0d1117;border:1px solid #30363d;border-radius:10px;padding:9px;margin:7px 0;border-inline-start:4px solid #8b949e}
 .task.st-new{border-color:#58a6ff}.task.st-discuss{border-color:#d29922}.task.st-doing{border-color:#238636}.task.st-done{border-color:#2ea043;opacity:.75}
 .task select{width:auto;padding:6px;font-size:14px;margin:0}
@@ -373,9 +380,20 @@ function addMsg(m){
   renderMsgs();
   if(Date.now()-m.ts<20000)speakAi(m);
 }
+function displayMsg(m){
+  const name=String(m.name||''),text=String(m.text||'');
+  const relayRe=/^\s*(?:🤖\s*)?(جمناي|شات جي بي تي)\s*(?:\(وصل عن طريق دعسوقة\))?\s*[:：]\s*/;
+  const hit=text.match(relayRe);
+  const who=hit?hit[1]:(name.includes('جمناي')?'جمناي':name.includes('شات جي بي تي')?'شات جي بي تي':null);
+  if(who)return{who:'🤖 '+who,body:hit?text.slice(hit[0].length):text.replace(/^\s*🤖\s*/,''),cls:who==='جمناي'?'ai-gemini':'ai-chatgpt',relay:true};
+  if(name.trim()==='دعسوقة')return{who:'🐞 دعسوقة',body:text,cls:'ai-daasooqa',relay:false};
+  return{who:name,body:text,cls:'',relay:false};
+}
 function renderMsgs(){
-  $('msgs').innerHTML=msgs.map(m=>'<div class="msg '+(m.from===me.id?'me':'')+'"><div class="who">'+esc(m.name)+'</div>'+esc(m.text)+
-    '<div class="time">'+new Date(m.ts).toLocaleTimeString('ar',{hour:'2-digit',minute:'2-digit'})+'</div></div>').join('');
+  $('msgs').innerHTML=msgs.map(m=>{const d=displayMsg(m);
+    return '<div class="msg '+d.cls+(!d.relay&&m.from===me.id&&!d.cls?' me':'')+'"><div class="who">'+esc(d.who)+
+    (d.relay?' <span class="relay">(وصل عن طريق دعسوقة)</span>':'')+'</div>'+esc(d.body)+
+    '<div class="time">'+new Date(m.ts).toLocaleTimeString('ar',{hour:'2-digit',minute:'2-digit'})+'</div></div>'}).join('');
   $('msgs').scrollTop=1e9;
 }
 function sendText(t){
@@ -510,10 +528,12 @@ function pickArVoice(){
   }catch(e){}
 }
 if('speechSynthesis' in window){pickArVoice();speechSynthesis.onvoiceschanged=pickArVoice}
-function aiSpeaker(name){
-  name=String(name||'');
-  if(name.includes('جمناي'))return{label:'جمناي',pitch:0.75,rate:0.95};
-  if(name.includes('شات جي بي تي'))return{label:'شات جي بي تي',pitch:1.0,rate:1.02};
+function aiSpeaker(name,text){
+  name=String(name||'');text=String(text||'');
+  const hit=text.match(/^\s*(?:🤖\s*)?(جمناي|شات جي بي تي)\s*(?:\(وصل عن طريق دعسوقة\))?\s*[:：]/);
+  const who=hit?hit[1]:name;
+  if(who.includes('جمناي'))return{label:'جمناي',pitch:0.75,rate:0.95};
+  if(who.includes('شات جي بي تي'))return{label:'شات جي بي تي',pitch:1.0,rate:1.02};
   if(name.trim()==='دعسوقة')return{label:'دعسوقة',pitch:1.35,rate:1.08};
   return null;
 }
@@ -522,12 +542,12 @@ function cleanForSpeech(t){
     .replace(/https?:\/\/\S+/g,'رابط')
     .replace(/[*_`#>~]/g,'')
     .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu,'')
-    .replace(/^\s*(جمناي|شات جي بي تي|دعسوقة)\s*[:：]\s*/,'')
+    .replace(/^\s*(?:🤖\s*)?(جمناي|شات جي بي تي|دعسوقة)\s*(?:\(وصل عن طريق دعسوقة\))?\s*[:：]\s*/,'')
     .replace(/\s+/g,' ').trim();
 }
 function speakAi(m){
   if(!aiVoice||!inCall||!('speechSynthesis' in window))return;
-  const sp=aiSpeaker(m.name);if(!sp)return;
+  const sp=aiSpeaker(m.name,m.text);if(!sp)return;
   if(/^\s*[📞📴🖥️📋🔗📁]/.test(m.text))return; // skip system notices
   const text=cleanForSpeech(m.text);if(!text)return;
   // split long replies into sentence chunks, queued in order, never overlapping
